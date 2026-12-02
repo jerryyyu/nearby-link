@@ -230,8 +230,11 @@ TypeScript options (`protocolVersion` on `NearbyServerOptions` and
 ## Behaviour worth knowing
 
 - **One session at a time** per device: a new `host` or `join` ends the last.
-  A handle from the session it replaced is inert: closing or stopping it,
-  or a send of it failing late, never touches the newer session.
+  The session it replaced is told so, once, through any transport on the
+  same plugin: a join still connecting rejects (`failed`, "replaced") and a
+  linked one reports closed, on this side only. Its handle is then inert:
+  closing or stopping it, or a send of it failing late, never touches the
+  newer session.
 - **Closing while connecting.** `NearbyClient.close()` (or a resume that gets
   no link within `linkSeconds`) aborts the native join, which stops looking
   and releases the screen wake lock (`JoinHandlers.signal`).

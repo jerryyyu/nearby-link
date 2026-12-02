@@ -83,26 +83,97 @@ it("a denied permission ends the host's wait for its listener", async () => {
   await expect(hosting).rejects.toMatchObject({ state: "denied" });
 });
 
-it("a join the page gave up on while it connected cannot end the join that replaced it", async () => {
+const live = (p: ReturnType<typeof standIn>) =>
+  ["peer", "message", "state", "refused"].reduce((n, e) => n + (p.listeners.get(e)?.size ?? 0), 0);
+
+for (const [name, second] of [
+  ["the same transport", (_p: ReturnType<typeof standIn>, first: ReturnType<typeof transport>) => first],
+  ["a second transport on the same plugin", (p: ReturnType<typeof standIn>) => transport(p)],
+] as const) {
+  it(`a join replaced before it connects, through ${name}, rejects once and leaves the replacement alone`, async () => {
+    const p = standIn();
+    const first = transport(p);
+    let firstClosed = 0;
+    const firstStates: string[] = [];
+    const old = first.join("K7Q2MX", { message: () => {}, closed: () => { firstClosed += 1; }, state: (st) => firstStates.push(st) });
+    await tick();
+    const got: string[] = [];
+    const fresh = second(p, first).join("K7Q2MX", { message: (t) => got.push(t), closed: () => {}, state: () => {} });
+    await expect(old).rejects.toMatchObject({ state: "failed", message: "replaced" });
+    await tick();
+    // only the replacement's three listeners are left
+    expect(live(p)).toBe(3);
+    const before = p.stops;
+    p.emit("peer", { peer: "host", state: "connected" });
+    const link = await fresh;
+    expect(p.stops).toBe(before);
+    p.emit("message", { peer: "host", text: "x" });
+    p.emit("state", { state: "notFound" });
+    expect(got).toEqual(["x"]);
+    expect(firstClosed).toBe(0);
+    expect(firstStates).toEqual([]);
+    link.close();
+    expect(live(p)).toBe(0);
+  });
+
+  it(`a linked join replaced through ${name} is told it closed, once, without stopping the replacement`, async () => {
+    const p = standIn();
+    const first = transport(p);
+    let firstClosed = 0;
+    const old = first.join("K7Q2MX", { message: () => {}, closed: () => { firstClosed += 1; }, state: () => {} });
+    await tick();
+    p.emit("peer", { peer: "host", state: "connected" });
+    const oldLink = await old;
+    const got: string[] = [];
+    const before = p.stops;
+    const fresh = second(p, first).join("K7Q2MX", { message: (t) => got.push(t), closed: () => {}, state: () => {} });
+    expect(firstClosed).toBe(1);
+    await tick();
+    p.emit("peer", { peer: "host", state: "connected" });
+    await fresh;
+    oldLink.close();
+    p.emit("message", { peer: "host", text: "y" });
+    expect(got).toEqual(["y"]);
+    expect(firstClosed).toBe(1);
+    expect(p.stops).toBe(before);
+    expect(live(p)).toBe(3);
+  });
+}
+
+it("a join whose listener registration fails part-way releases every registration, including one that resolves late", async () => {
   const p = standIn();
-  const session: PluginSession = { owner: 0 };
-  const first = transport(p, session);
-  const second = transport(p, session);
-  let firstClosed = 0;
-  const old = first.join("K7Q2MX", { message: () => {}, closed: () => { firstClosed += 1; }, state: () => {} });
+  const add = p.addListener.bind(p);
+  let lateDone = () => {};
+  p.addListener = async (event: string, fn: (ev: Record<string, unknown>) => void) => {
+    if (event === "state") throw new Error("registration refused");
+    if (event === "peer") {
+      await new Promise<void>((ok) => { lateDone = ok; });
+    }
+    return add(event, fn);
+  };
+  const t = transport(p);
+  await expect(t.join("K7Q2MX", { message: () => {}, closed: () => {}, state: () => {} })).rejects.toBeInstanceOf(NearbyError);
+  expect(live(p)).toBe(0);
+  lateDone();
   await tick();
-  const got: string[] = [];
-  const fresh = second.join("K7Q2MX", { message: (t) => got.push(t), closed: () => {}, state: () => {} });
+  expect(live(p)).toBe(0);
+});
+
+it("a host whose listener registration fails part-way releases every registration", async () => {
+  const p = standIn();
+  const add = p.addListener.bind(p);
+  let lateDone = () => {};
+  p.addListener = async (event: string, fn: (ev: Record<string, unknown>) => void) => {
+    if (event === "refused") throw new Error("registration refused");
+    if (event === "message") await new Promise<void>((ok) => { lateDone = ok; });
+    return add(event, fn);
+  };
+  const t = transport(p);
+  await expect(t.host("K7Q2MX", { peer: () => {}, message: () => {}, state: () => {} })).rejects.toBeInstanceOf(NearbyError);
+  lateDone();
   await tick();
-  const before = p.stops;
-  p.emit("peer", { peer: "host", state: "connected" });
-  const link = await fresh;
-  await expect(Promise.race([old.then(() => "linked", () => "failed"), tick().then(() => "pending")])).resolves.toBe("pending");
-  expect(p.stops).toBe(before);
-  p.emit("message", { peer: "host", text: "x" });
-  expect(got).toEqual(["x"]);
-  expect(firstClosed).toBe(0);
-  link.close();
+  expect(live(p)).toBe(0);
+  expect(p.hosts).toEqual([]);
 });
 
 it("a host send the plugin refuses reaches the host as a failed send, for its link alone", async () => {
@@ -159,6 +230,8 @@ it("an old join handle on the same transport cannot tear down the join that repl
   await tick();
   p.emit("peer", { peer: "host", state: "connected" });
   const fresh = await freshLinking;
+  // replaced: the old caller was told its link closed, on this side only
+  expect(oldClosed).toBe(1);
   const before = p.stops;
   oldLink.close();
   late[0](new Error("the old link's send failed"));
@@ -170,7 +243,7 @@ it("an old join handle on the same transport cannot tear down the join that repl
   fresh.close();
   expect(freshClosed).toBe(1);
   expect(p.stops).toBe(before + 1);
-  expect(oldClosed).toBe(0);
+  expect(oldClosed).toBe(1);
 });
 
 it("an old host handle on the same transport cannot stop the host that replaced it", async () => {

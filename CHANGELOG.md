@@ -24,7 +24,11 @@ format (see README, "Wire protocol") is a major version.
 ### Fixed (before the first release, from the review in issue #1)
 - A host or join handle can no longer stop, deafen or close the session that
   replaced it on the same transport: listeners, stop, close and late send
-  failures are scoped to the operation that made each handle.
+  failures are scoped to the operation that made each handle. Ownership is
+  per plugin: a newer operation, through any transport on that plugin,
+  rejects a join still connecting or closes a linked one, exactly once; a
+  listener registration that fails part-way releases every registration,
+  including ones that resolve later.
 - A join aborts through `JoinHandlers.signal`; `NearbyClient.close()` and a
   resume's link timeout during connecting now stop the native join and
   release the screen wake lock.
