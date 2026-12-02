@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  swift:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test the core on macOS
+        # the loopback test needs multicast DNS between two local processes,
+        # which hosted runners do not reliably allow
+        env:
+          NEARBY_LINK_SKIP_LOOPBACK: "1"
+        run: swift test
+      - name: Build the Capacitor plugin for the iOS simulator
+        run: xcodebuild build -scheme CapacitorNearbyLink -destination 'generic/platform=iOS Simulator' -quiet

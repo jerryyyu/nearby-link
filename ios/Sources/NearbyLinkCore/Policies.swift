@@ -1,0 +1,181 @@
+import Foundation
+
+// The engine's decisions that need no radio, kept pure so they are tested
+// on any machine.
+
+/// When a host's listener is made again. One that is waiting (made while
+/// the Local Network alert was up, or before the network was there) has
+/// nothing that wakes it, so it is made again after a backoff that doubles
+/// from `first` to `max`; one that fails before it was ever up is retried
+/// `failRetries` times (any number while the permission is the cause)
+/// before the host's call rejects; one that fails after it was up was
+/// stopped by the system, and is advertised again on the app's return.
+public struct ListenerRetry {
+    public static let first: TimeInterval = 1
+    public static let max: TimeInterval = 8
+    public static let failRetries = 3
+    public enum OnFailed: Equatable { case lost, retry, reject }
+
+    public private(set) var delay = first
+    public private(set) var failures = 0
+
+    public init() {}
+
+    /// The wait before the next listener, doubling each time.
+    public mutating func nextDelay() -> TimeInterval {
+        let d = delay
+        delay = min(delay * 2, Self.max)
+        return d
+    }
+
+    public mutating func ready() {
+        delay = Self.first
+        failures = 0
+    }
+
+    public mutating func failed(wasUp: Bool, policyDenied: Bool) -> OnFailed {
+        if wasUp { return .lost }
+        failures += 1
+        return policyDenied || failures <= Self.failRetries ? .retry : .reject
+    }
+}
+
+/// How a joiner looks for its host. A resume looks for a short time and the
+/// page starts the next look at once, so a network that comes back is
+/// noticed within seconds; a first look keeps the longer search. The host
+/// the last link went to is tried first.
+public enum JoinPlan {
+    public static let findTimeout: TimeInterval = 12
+    public static let resumeFindTimeout: TimeInterval = 4
+
+    public static func findTimeout(resuming: Bool) -> TimeInterval {
+        resuming ? resumeFindTimeout : findTimeout
+    }
+
+    /// The candidates in try order for a stack popped from its end: the one
+    /// named `prefer` (the last host's service) last, so it is tried first;
+    /// the rest keep their order.
+    public static func ordered<T>(_ items: [T], name: (T) -> String?, prefer: String?) -> [T] {
+        guard let prefer = prefer else { return items }
+        return items.filter { name($0) != prefer } + items.filter { name($0) == prefer }
+    }
+}
+
+/// Which interface a link runs on. Peer-to-peer Wi-Fi (AWDL, "awdl0", and
+/// its low-latency companion "llw0") hops channels and answers far slower
+/// than the access point's Wi-Fi; with Wi-Fi off it is the only way to the
+/// host. While the access point's Wi-Fi is up a look leaves peer-to-peer out
+/// of both the browse and the connection, and allows it only when no host is
+/// found over Wi-Fi within `wifiFirstSeconds`; with no Wi-Fi network
+/// peer-to-peer is the way, from the start.
+public enum LinkPath {
+    public static let wifiFirstSeconds: TimeInterval = 2
+
+    public static func isPeerToPeer(_ interfaceName: String?) -> Bool {
+        guard let name = interfaceName else { return false }
+        return name.hasPrefix("awdl") || name.hasPrefix("llw")
+    }
+
+    /// Whether the device has joined a Wi-Fi network: the path is usable
+    /// over a Wi-Fi interface that is not peer-to-peer, with a gateway.
+    public static func wifiJoined(satisfied: Bool, wifiInterfaces: [String], gateways: Int) -> Bool {
+        satisfied && gateways > 0 && wifiInterfaces.contains { !isPeerToPeer($0) }
+    }
+
+    /// Whether the joiner keeps browsing once linked: on a peer-to-peer link
+    /// with no Wi-Fi network, where the AWDL data path stays up only while
+    /// the device still has Bonjour interest in the host. On Wi-Fi the
+    /// browse stops, as it makes the radio hop to the peer-to-peer channel.
+    public static func keepBrowsing(peerToPeer: Bool, wifiUp: Bool) -> Bool {
+        peerToPeer && !wifiUp
+    }
+
+    /// Whether a look's browse and connections may use peer-to-peer.
+    public static func includePeerToPeer(wifiUp: Bool, fellBack: Bool) -> Bool {
+        !wifiUp || fellBack
+    }
+}
+
+/// Moving a host link off peer-to-peer: once a link on AWDL sees the host
+/// over the access point's Wi-Fi, it is remade there, once; it may move
+/// again only after a link has come up over Wi-Fi, or after a link made by
+/// a look that never tried Wi-Fi, so a host reachable only peer-to-peer is
+/// never chased in a loop.
+public struct Migration {
+    /// The pause between Wi-Fi looks for a host still reached peer-to-peer.
+    public static let lookAgainSeconds: TimeInterval = 10
+    /// How long one Wi-Fi look for the host runs.
+    public static let lookSeconds: TimeInterval = 20
+    public private(set) var done = false
+
+    public init() {}
+
+    /// `hostOffWifi`: the look that made this link found no host over Wi-Fi
+    /// at all, or never tried Wi-Fi, so a later sight of it there is news,
+    /// not the loop this guards against.
+    public mutating func linkUp(peerToPeer: Bool, hostOffWifi: Bool = false) {
+        if !peerToPeer || hostOffWifi { done = false }
+    }
+
+    public mutating func shouldMove(peerToPeer: Bool, wifiUp: Bool, hostSeenOverWifi: Bool) -> Bool {
+        guard peerToPeer, wifiUp, hostSeenOverWifi, !done else { return false }
+        done = true
+        return true
+    }
+
+    /// Whether a timer's browser is the Wi-Fi browse still running: one
+    /// already ended (released, so nil) is not, though nil === nil.
+    public static func isCurrentBrowse(_ browser: AnyObject?, _ current: AnyObject?) -> Bool {
+        guard let browser = browser else { return false }
+        return current === browser
+    }
+
+    /// Whether a browse result is the host the link went to. The host
+    /// advertises under a new instance name each time its listener is made
+    /// again but keeps its salt, so the salt names the session; the name is
+    /// the fallback when either salt is unknown.
+    public static func sameHost(name: String?, salt: String?, linkedName: String?, linkedSalt: String?) -> Bool {
+        if let salt = salt, let linkedSalt = linkedSalt { return salt == linkedSalt }
+        return linkedName == nil || name == linkedName
+    }
+}
+
+/// The device's network path, as NWPathMonitor reports it: `update` says
+/// whether this report is a regain (satisfied after unsatisfied), when the
+/// look must start over on fresh endpoints.
+public struct PathWatch {
+    public private(set) var satisfied: Bool?
+
+    public init() {}
+
+    public mutating func update(_ now: Bool) -> Bool {
+        let regained = now && satisfied == false
+        satisfied = now
+        return regained
+    }
+}
+
+/// Moving a host link off peer-to-peer, make before break: a link to the
+/// host over Wi-Fi is made while the peer-to-peer one still carries, and
+/// only once it is ready is the old one dropped. The page's resume, which
+/// that drop starts, takes the ready link at once instead of looking from
+/// scratch, if it comes within `keepSeconds` for the same code; an untaken
+/// one is cancelled.
+public enum Handover {
+    public static let keepSeconds: TimeInterval = 3
+
+    public static func adoptable(age: TimeInterval, code: String, joinCode: String) -> Bool {
+        !code.isEmpty && code == joinCode && age >= 0 && age <= keepSeconds
+    }
+}
+
+/// Why the screen must stay awake, by name: the link's own reason and any
+/// the app adds. The idle timer is the system's again only when none holds.
+public struct AwakeReasons: Equatable {
+    public private(set) var reasons: Set<String> = []
+    public init() {}
+    public mutating func set(_ reason: String, _ on: Bool) {
+        if on { reasons.insert(reason) } else { reasons.remove(reason) }
+    }
+    public var any: Bool { !reasons.isEmpty }
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.build/
+.swiftpm/
+DerivedData/
+Package.resolved
+*.xcuserstate
+xcuserdata/
+.DS_Store
+*.log
+coverage/

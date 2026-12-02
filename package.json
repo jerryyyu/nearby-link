@@ -1,0 +1,60 @@
+{
+  "name": "capacitor-nearby-link",
+  "version": "0.1.0",
+  "description": "Encrypted peer-to-peer links between nearby iPhones and iPads over Bonjour and Wi-Fi, for Capacitor apps: host a session, join it with a short code, exchange ordered text frames.",
+  "author": "Jerry Yu",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/esm/index.js",
+  "module": "dist/esm/index.js",
+  "types": "dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js"
+    },
+    "./testing": {
+      "types": "./dist/esm/testing.d.ts",
+      "import": "./dist/esm/testing.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "ios/Sources/",
+    "Package.swift",
+    "CapacitorNearbyLink.podspec",
+    "SECURITY.md"
+  ],
+  "keywords": [
+    "capacitor",
+    "plugin",
+    "native",
+    "bonjour",
+    "peer-to-peer",
+    "local-network",
+    "multiplayer",
+    "tls-psk"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "swift:build": "swift build",
+    "swift:test": "swift test",
+    "prepublishOnly": "npm run build"
+  },
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  },
+  "peerDependencies": {
+    "@capacitor/core": ">=8.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/core": "^8.6.0",
+    "@types/node": "^24.19.4",
+    "typescript": "~6.0.2",
+    "vitest": "^4.1.10"
+  }
+}
