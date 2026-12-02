@@ -3,8 +3,9 @@
 // device id through, a replaced join never touches the join that replaced
 // it, and asynchronous send failures and native refusals reach the host.
 import { expect, it } from "vitest";
-import type { NearbyLinkPlugin } from "../src/definitions";
-import { NearbyError, pluginTransport, type PluginSession } from "../src/index";
+import type { NearbyLinkPlugin } from "../src/definitions.js";
+import { DEFAULT_LIMITS, NearbyClient, NearbyError, nativeTransport, pluginTransport, type PluginSession } from "../src/index.js";
+import { VirtualClock } from "../src/testing.js";
 
 function standIn() {
   const listeners = new Map<string, Set<(ev: Record<string, unknown>) => void>>();
@@ -139,4 +140,132 @@ it("a stopped host link stops the plugin only while it still owns it", async () 
   const before = p.stops;
   hostA.stop();
   expect(p.stops).toBe(before);
+});
+
+it("an old join handle on the same transport cannot tear down the join that replaced it, even by a late send failure", async () => {
+  const p = standIn();
+  const t = transport(p);
+  const late: ((e: Error) => void)[] = [];
+  p.send = () => new Promise<void>((_, no) => { late.push(no); });
+  let oldClosed = 0;
+  const oldLinking = t.join("K7Q2MX", { message: () => {}, closed: () => { oldClosed += 1; }, state: () => {} });
+  await tick();
+  p.emit("peer", { peer: "host", state: "connected" });
+  const oldLink = await oldLinking;
+  oldLink.send("pending on the old link");
+  const got: string[] = [];
+  let freshClosed = 0;
+  const freshLinking = t.join("K7Q2MX", { message: (x) => got.push(x), closed: () => { freshClosed += 1; }, state: () => {} });
+  await tick();
+  p.emit("peer", { peer: "host", state: "connected" });
+  const fresh = await freshLinking;
+  const before = p.stops;
+  oldLink.close();
+  late[0](new Error("the old link's send failed"));
+  await tick();
+  expect(p.stops).toBe(before);
+  p.emit("message", { peer: "host", text: "still here" });
+  expect(got).toEqual(["still here"]);
+  expect(freshClosed).toBe(0);
+  fresh.close();
+  expect(freshClosed).toBe(1);
+  expect(p.stops).toBe(before + 1);
+  expect(oldClosed).toBe(0);
+});
+
+it("an old host handle on the same transport cannot stop the host that replaced it", async () => {
+  const p = standIn();
+  const t = transport(p);
+  const oldHost = await t.host("K7Q2MX", { peer: () => {}, message: () => {}, state: () => {} });
+  const got: string[] = [];
+  const fresh = await t.host("K7Q2MY", { peer: () => {}, message: (_peer, text) => got.push(text), state: () => {} });
+  const before = p.stops;
+  oldHost.stop();
+  expect(p.stops).toBe(before);
+  p.emit("message", { peer: "p1", text: "x" });
+  expect(got).toEqual(["x"]);
+  fresh.stop();
+  expect(p.stops).toBe(before + 1);
+});
+
+it("a host replaced while its listeners were being added never starts the plugin or touches the newer session", async () => {
+  const p = standIn();
+  const session: PluginSession = { owner: 0 };
+  const a = transport(p, session);
+  const b = transport(p, session);
+  const stale = a.host("K7Q2MX", { peer: () => {}, message: () => {}, state: () => {} });
+  const got: string[] = [];
+  const fresh = b.host("K7Q2MY", { peer: () => {}, message: (_peer, text) => got.push(text), state: () => {} });
+  await expect(stale).rejects.toMatchObject({ state: "failed" });
+  await fresh;
+  expect(p.hosts).toEqual(["K7Q2MY"]);
+  p.emit("message", { peer: "p1", text: "x" });
+  expect(got).toEqual(["x"]);
+});
+
+it("a join that fails while the plugin's join call is still running leaves no unhandled rejection", async () => {
+  const p = standIn();
+  let finishJoin = () => {};
+  p.join = () => new Promise<void>((ok) => { finishJoin = ok; });
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const t = transport(p);
+    const linking = t.join("K7Q2MX", { message: () => {}, closed: () => {}, state: () => {} });
+    await tick();
+    p.emit("state", { state: "notFound" });
+    await tick();
+    await tick();
+    finishJoin();
+    await expect(linking).rejects.toMatchObject({ state: "notFound" });
+    await tick();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  expect(unhandled).toEqual([]);
+});
+
+it("an aborted join stops the plugin's join and hears nothing more", async () => {
+  const p = standIn();
+  const t = transport(p);
+  const states: string[] = [];
+  const abort = new AbortController();
+  const linking = t.join("K7Q2MX", { message: () => {}, closed: () => {}, state: (s) => states.push(s), signal: abort.signal });
+  await tick();
+  const before = p.stops;
+  abort.abort();
+  await expect(linking).rejects.toBeInstanceOf(NearbyError);
+  expect(p.stops).toBe(before + 1);
+  for (const event of ["peer", "message", "state"]) expect(p.listeners.get(event)?.size ?? 0).toBe(0);
+  p.emit("state", { state: "notFound" });
+  expect(states).toEqual([]);
+});
+
+it("a client closed while it connects, or a resume that times out, ends the native join and its wake lock", async () => {
+  const p = standIn();
+  const t = transport(p);
+  const clock = new VirtualClock();
+  const c = new NearbyClient(t, "K7Q2MX", { clock });
+  await tick();
+  const before = p.stops;
+  c.close();
+  await tick();
+  expect(p.stops).toBe(before + 1);
+  for (const event of ["peer", "message", "state"]) expect(p.listeners.get(event)?.size ?? 0).toBe(0);
+
+  const resumed = new NearbyClient(t, "K7Q2MX", { clock, resume: true });
+  await tick();
+  const mid = p.stops;
+  await clock.advance(DEFAULT_LIMITS.linkSeconds + 1);
+  expect(resumed.readyState).toBe(NearbyClient.CLOSED);
+  expect(p.stops).toBe(mid + 1);
+  for (const event of ["peer", "message", "state"]) expect(p.listeners.get(event)?.size ?? 0).toBe(0);
+});
+
+it("a native transport made many times with one logger adds one debugLog listener", () => {
+  const p = standIn();
+  const log = () => {};
+  for (let i = 0; i < 5; i++) nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log });
+  return tick().then(() => expect(p.listeners.get("debugLog")?.size).toBe(1));
 });

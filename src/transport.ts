@@ -52,6 +52,10 @@ export interface JoinHandlers {
   /** A resume of an earlier link: the native side looks in short cycles and
    *  tries the host it last reached first. */
   resume?: boolean;
+  /** Aborting it ends the join: before the link is up the join rejects and
+   *  the native look stops (with its screen wake lock); after, it closes
+   *  the link as close() would. */
+  signal?: AbortSignal;
 }
 
 export interface JoinLink {

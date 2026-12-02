@@ -15,12 +15,15 @@ public struct NearbyLinkConfig: Equatable {
     /// joiner tries only hosts with its own version and reports `version`
     /// when every host it saw had another.
     public var protocolVersion = 1
-    /// Wire: the symbols a code may use (codes are upper-cased first).
+    /// Wire: the symbols a code may use, printable ASCII other than space
+    /// and lower case (codes are trimmed and upper-cased first).
     public var codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     /// Wire: the code's length.
     public var codeLength = 6
-    /// Wire: PBKDF2-HMAC-SHA256 iterations for the key.
+    /// Wire: PBKDF2-HMAC-SHA256 iterations for the key, 10,000 to
+    /// 2,000,000 (a joiner derives one key per host it tries).
     public var kdfIterations: UInt32 = 150_000
+    public static let kdfIterationRange: ClosedRange<UInt32> = 10_000...2_000_000
     /// Wire: the largest WebSocket message either end accepts, in bytes.
     public var maxMessageBytes = 16 * 1024
     /// A host away from the app longer than this ends its session.
@@ -55,9 +58,11 @@ public struct NearbyLinkConfig: Equatable {
         guard (0...9999).contains(protocolVersion) else { throw Invalid.protocolVersion }
         let symbols = Array(codeAlphabet)
         guard (2...256).contains(symbols.count), Set(symbols).count == symbols.count,
-              symbols.allSatisfy({ $0.isASCII && !$0.isLowercase && !$0.isWhitespace }) else { throw Invalid.codeAlphabet }
+              symbols.allSatisfy({ ch in
+                  ch.unicodeScalars.count == 1 && (0x21...0x7E).contains(ch.unicodeScalars.first!.value) && !ch.isLowercase
+              }) else { throw Invalid.codeAlphabet }
         guard (4...32).contains(codeLength) else { throw Invalid.codeLength }
-        guard kdfIterations >= 10_000 else { throw Invalid.kdfIterations }
+        guard Self.kdfIterationRange.contains(kdfIterations) else { throw Invalid.kdfIterations }
         guard (1024...(1 << 20)).contains(maxMessageBytes) else { throw Invalid.maxMessageBytes }
         guard hostWindowSeconds > 0, maxConnected > 0, maxPending > 0, maxPendingPerAddress > 0 else { throw Invalid.limits }
         return self
@@ -66,10 +71,11 @@ public struct NearbyLinkConfig: Equatable {
     /// Bits of guessing a code takes.
     public var codeBits: Double { Double(codeLength) * log2(Double(Array(codeAlphabet).count)) }
 
-    /// The code as the key sees it (upper-cased), or nil when it is not a
-    /// code of this format.
+    /// The code as the key sees it (trimmed and upper-cased, as the
+    /// TypeScript normalizeCode does), or nil when it is not a code of this
+    /// format.
     public func normalized(_ code: String) -> String? {
-        let up = code.uppercased()
+        let up = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let symbols = Set(codeAlphabet)
         guard up.count == codeLength, up.allSatisfy({ symbols.contains($0) }) else { return nil }
         return up

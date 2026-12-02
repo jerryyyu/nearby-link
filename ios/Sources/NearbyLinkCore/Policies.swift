@@ -43,7 +43,10 @@ public struct ListenerRetry {
 /// How a joiner looks for its host. A resume looks for a short time and the
 /// page starts the next look at once, so a network that comes back is
 /// noticed within seconds; a first look keeps the longer search. The host
-/// the last link went to is tried first.
+/// the last link went to is tried first, the rest in random order, and a
+/// look starts tries until its deadline, however many fail: anyone on the
+/// network can advertise hosts of the service type, and a run of them must
+/// not crowd out the real one.
 public enum JoinPlan {
     public static let findTimeout: TimeInterval = 12
     public static let resumeFindTimeout: TimeInterval = 4
@@ -52,12 +55,27 @@ public enum JoinPlan {
         resuming ? resumeFindTimeout : findTimeout
     }
 
-    /// The candidates in try order for a stack popped from its end: the one
-    /// named `prefer` (the last host's service) last, so it is tried first;
-    /// the rest keep their order.
-    public static func ordered<T>(_ items: [T], name: (T) -> String?, prefer: String?) -> [T] {
-        guard let prefer = prefer else { return items }
-        return items.filter { name($0) != prefer } + items.filter { name($0) == prefer }
+    /// The candidates in try order for a stack popped from its end: the last
+    /// host's (by its salt, which outlives its instance name, or else by its
+    /// name) last, so it is tried first; the rest shuffled.
+    public static func ordered<T>(_ items: [T], name: (T) -> String?, salt: (T) -> String?,
+                                  preferName: String?, preferSalt: String?,
+                                  shuffle: (inout [T]) -> Void = { $0.shuffle() }) -> [T] {
+        var rest: [T] = []
+        var preferred: [T] = []
+        for item in items {
+            let isLast: Bool
+            if let want = preferSalt, let have = salt(item) { isLast = have == want } else { isLast = preferName != nil && name(item) == preferName }
+            if isLast { preferred.append(item) } else { rest.append(item) }
+        }
+        shuffle(&rest)
+        return rest + preferred
+    }
+
+    /// Whether a look starts another try: before its deadline, with a slot
+    /// free (a try is in flight from its key derivation to its handshake).
+    public static func mayStartTry(now: TimeInterval, deadline: TimeInterval, inFlight: Int, maxInFlight: Int) -> Bool {
+        now < deadline && inFlight < maxInFlight
     }
 }
 
@@ -178,4 +196,14 @@ public struct AwakeReasons: Equatable {
         if on { reasons.insert(reason) } else { reasons.remove(reason) }
     }
     public var any: Bool { !reasons.isEmpty }
+}
+
+/// Seconds on a clock that only moves forward and keeps counting while the
+/// device sleeps, for the engine's spacing, deadlines and away times: a
+/// wall-clock step (a network time update, the user changing the time)
+/// must not stretch or skip them.
+public enum MonotonicClock {
+    public static func now() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9
+    }
 }

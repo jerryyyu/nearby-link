@@ -1,5 +1,5 @@
 import { WebPlugin } from "@capacitor/core";
-import type { NearbyCapabilities, NearbyLinkPlugin } from "./definitions";
+import type { NearbyCapabilities, NearbyLinkPlugin } from "./definitions.js";
 
 /** Browsers have no Bonjour or raw sockets: nothing here links. */
 export class NearbyLinkWeb extends WebPlugin implements Partial<NearbyLinkPlugin> {

@@ -1,8 +1,8 @@
 // The joiner's client: it opens, keeps the link honest (pings, silence,
 // stuck links, keepalive) and handles a resume's hello and its answer.
 import { describe, expect, it } from "vitest";
-import { DEFAULT_LIMITS, KEEPALIVE_TEXT, NearbyClient, PING_TEXT, RESUME_REFUSED, parseObject } from "../src/index";
-import { CODE, CounterTable, isClosed, isOpen } from "./harness";
+import { DEFAULT_LIMITS, KEEPALIVE_TEXT, NearbyClient, PING_TEXT, RESUME_REFUSED, parseObject } from "../src/index.js";
+import { CODE, CounterTable, isClosed, isOpen } from "./harness.js";
 
 describe("a joiner's client", () => {
   it("a first join sends its hello and opens at once; the host's frames follow in order", async () => {

@@ -18,14 +18,27 @@ export function codeBits(format: CodeFormat = DEFAULT_CODE_FORMAT): number {
   return format.length * Math.log2(format.alphabet.length);
 }
 
+/** Throws unless `format` is one the native side accepts: 2 to 256
+ *  distinct symbols of printable ASCII other than space and lower case,
+ *  and a length of at least 1. */
+export function checkFormat(format: CodeFormat): void {
+  const symbols = [...format.alphabet];
+  if (symbols.length < 2 || symbols.length > 256) throw new Error("alphabet must have 2 to 256 symbols");
+  if (new Set(symbols).size !== symbols.length) throw new Error("alphabet symbols must be distinct");
+  if (!/^[\x21-\x7E]+$/.test(format.alphabet) || format.alphabet !== format.alphabet.toUpperCase()) {
+    throw new Error("alphabet must be printable ASCII with no space or lower case");
+  }
+  if (!Number.isInteger(format.length) || format.length < 1) throw new Error("code length must be a positive integer");
+}
+
 /** A fresh code. One byte per character with rejection above the largest
  *  multiple of the alphabet's size, so every symbol is equally likely. */
 export function newCode(
   format: CodeFormat = DEFAULT_CODE_FORMAT,
   random: (buf: Uint8Array<ArrayBuffer>) => void = (b) => globalThis.crypto.getRandomValues(b),
 ): string {
+  checkFormat(format);
   const n = format.alphabet.length;
-  if (n < 2 || n > 256) throw new Error("alphabet must have 2 to 256 symbols");
   const limit = 256 - (256 % n);
   let out = "";
   const buf = new Uint8Array(16);

@@ -6,10 +6,10 @@
 // client, a resume), keeps a peer-to-peer radio awake while the app marks
 // the session active, and on a resume can send once more the message the
 // last link may have lost (ResendPolicy).
-import { type Clock, type PauseWatch, pauseWatch, realClock } from "./clock";
-import { frameType, silentLogger, spread, type Logger } from "./log";
-import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, limitsWith, utf8Bytes, type Json, type Limits } from "./protocol";
-import type { JoinLink, LinkState, NearbyTransport } from "./transport";
+import { type Clock, type PauseWatch, pauseWatch, realClock } from "./clock.js";
+import { frameType, silentLogger, spread, type Logger } from "./log.js";
+import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, limitsWith, utf8Bytes, type Json, type Limits } from "./protocol.js";
+import type { JoinLink, LinkState, NearbyTransport } from "./transport.js";
 
 type Handler<E> = ((ev: E) => void) | null;
 
@@ -42,21 +42,37 @@ export function newResendStore(): ResendStore {
 }
 
 /**
- * Which messages may be sent again after a link is rebuilt, and when. A
- * message is sent again at most once, and only when the host's answer to
- * the resume shows it was never applied, so it can never apply twice:
+ * Which messages may be sent again after a link is rebuilt, and when.
  *
- * - `kindOf` names a tracked message's kind (or null: never resent);
+ * The guarantee is at-most-once retransmission, not exactly-once effects:
+ * the client sends a tracked message again at most once, and only when the
+ * host's answer to the resume (its latest context frame) says the message
+ * is still owed. Whether that is true is the policy's judgment of a
+ * snapshot; a host that applies messages asynchronously, or answers before
+ * it has applied what it received, can show a message as owed that it is
+ * about to apply. For any action that must not apply twice, give each
+ * message an application request id and have the host drop ids it has
+ * already applied; for an idempotent one (a move for a numbered turn, say)
+ * the snapshot is enough.
+ *
+ * - `kindOf` names a tracked message's kind (or null: never resent); one
+ *   message per kind is pending at a time, the latest;
  * - `isContext` picks the host frames that show what the app is being asked
  *   (a state snapshot, say): the latest one is what an outgoing message
  *   answers;
  * - `tracks` says whether a context frame names the decision a message
  *   answers (default: always);
- * - `stillOwed` says whether a context frame (null when the host answered
- *   with something that is not context, such as an error) still asks for
- *   the pending message, so sending it again applies it once;
+ * - `stillOwed` says whether a context frame still asks for the pending
+ *   message, so sending it again applies it once. It gets the latest
+ *   context frame that came with the host's answer to the resume, or null
+ *   when there was none (the host answered with an error, say);
  * - `isAnswer` picks the host frames that settle pending messages (default:
- *   isContext).
+ *   isContext);
+ * - `idOf` names a message's identity (its request id). When given, a
+ *   message the app sends with the id of one the client has just sent again
+ *   (the app's own retry) is not sent a second time, until the host's
+ *   answer settles it. Without it nothing the app sends is dropped, so two
+ *   identical texts are two messages.
  */
 export interface ResendPolicy {
   kindOf(text: string): string | null;
@@ -64,7 +80,12 @@ export interface ResendPolicy {
   tracks?(context: string, text: string, kind: string): boolean;
   stillOwed(context: string | null, pending: PendingMessage): boolean;
   isAnswer?(text: string): boolean;
+  idOf?(text: string): string | null;
 }
+
+/** Host frames a resume holds while it waits for the host's answer; past
+ *  this the attempt ends, for a fresh one. */
+export const EARLY_FRAMES_MAX = 256;
 
 export interface NearbyClientOptions {
   clock?: Clock;
@@ -138,11 +159,14 @@ export class NearbyClient {
    *  silence and a pong's wait leave them out. */
   private pauses: PauseWatch;
   private offPauses: () => void = () => {};
-  /** Texts this link sent again after its resume: the same text from the
-   *  app (its own retry) is not sent a second time. */
-  private resentTexts = new Set<string>();
+  /** The ids (ResendPolicy.idOf) of the messages this link sent again after
+   *  its resume: the app's own retry of one is not sent a second time. */
+  private resentIds = new Set<string>();
   /** The latest context frame handed to the app. */
   private seen: string | null = null;
+  /** Ends the transport's join when the client closes before (or after)
+   *  its link is up. */
+  private readonly abort = new AbortController();
 
   constructor(transport: NearbyTransport, code: string, opts: NearbyClientOptions = {}) {
     this.opts = opts;
@@ -174,8 +198,9 @@ export class NearbyClient {
       .join(code, {
         message: (text) => this.onFrame(text),
         closed: () => this.finish(),
-        state: (state, detail) => this.opts.onState?.(state, detail),
+        state: (state, detail) => { if (this.readyState !== NearbyClient.CLOSED) this.opts.onState?.(state, detail); },
         resume,
+        signal: this.abort.signal,
       })
       .then(
         (link) => this.linked(link, started),
@@ -242,6 +267,11 @@ export class NearbyClient {
       this.heard = this.clock.now();
       if (text === PONG_TEXT) this.pingSent = null;
       if (text === PONG_TEXT || text === KEEPALIVE_TEXT) return;
+      if (this.early.length >= EARLY_FRAMES_MAX) {
+        this.say(`awaiting: over ${EARLY_FRAMES_MAX} frames and no answer; a fresh attempt`);
+        this.close();
+        return;
+      }
       this.early.push(text);
       this.say(`awaiting: in ${frameType(text)}`);
       if (this.opts.isHelloAnswer?.(text) ?? true) this.answered(text);
@@ -323,7 +353,11 @@ export class NearbyClient {
     const early = this.early;
     this.early = [];
     for (const text of early) this.noteSeen(text);
-    this.sendAgain(link, this.isContext(answer) ? answer : null);
+    // the answer is the last of them: the latest context among them is what
+    // the host showed with its answer
+    let context: string | null = null;
+    for (const text of early) if (this.isContext(text)) context = text;
+    this.sendAgain(link, context);
     this.opened(link);
     for (const text of early) {
       if (this.readyState !== NearbyClient.OPEN) return;
@@ -345,11 +379,13 @@ export class NearbyClient {
     const context = r.policy.isContext(text) ? text : null;
     const owed = new Set<string>();
     for (const [kind, pending] of r.store) {
-      if (r.policy.stillOwed(context, pending)) owed.add(pending.text);
-      else r.store.delete(kind);
+      if (r.policy.stillOwed(context, pending)) {
+        const id = r.policy.idOf?.(pending.text) ?? null;
+        if (id !== null) owed.add(id);
+      } else r.store.delete(kind);
     }
-    // a message sent again is settled: the same text later is a new message
-    for (const t of this.resentTexts) if (!owed.has(t)) this.resentTexts.delete(t);
+    // a message sent again is settled: the same id later is a new message
+    for (const id of this.resentIds) if (!owed.has(id)) this.resentIds.delete(id);
   }
 
   /** Just resumed: a message the last link sent and the host never answered
@@ -370,7 +406,8 @@ export class NearbyClient {
         return;
       }
       pending.resent = true;
-      this.resentTexts.add(pending.text);
+      const id = r.policy.idOf?.(pending.text) ?? null;
+      if (id !== null) this.resentIds.add(id);
       this.sentAt = this.clock.now();
       sent = true;
       this.say(`resume: the unanswered ${pending.kind} sent again`);
@@ -532,7 +569,8 @@ export class NearbyClient {
       return;
     }
     const link = this.link;
-    if (this.resentTexts.has(text)) {
+    const id = this.resentIds.size ? this.opts.resend?.policy.idOf?.(text) ?? null : null;
+    if (id !== null && this.resentIds.has(id)) {
       this.say(`out ${frameType(text)}: already sent again on this link`);
       return;
     }
@@ -571,6 +609,8 @@ export class NearbyClient {
     this.awaiting = false;
     this.early = [];
     this.link = null;
+    // a join still looking stops now, with its wake lock
+    this.abort.abort();
     this.onclose?.({} as CloseEvent);
   }
 }

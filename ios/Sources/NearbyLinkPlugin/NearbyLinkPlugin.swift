@@ -75,7 +75,7 @@ public class NearbyLinkPlugin: CAPPlugin, CAPBridgedPlugin {
         config.codeLength = c.getInt("codeLength", config.codeLength)
         config.kdfIterations = UInt32(clamping: c.getInt("kdfIterations", Int(config.kdfIterations)))
         config.maxMessageBytes = c.getInt("maxMessageBytes", config.maxMessageBytes)
-        config.hostWindowSeconds = TimeInterval(c.getInt("hostWindowSeconds", Int(config.hostWindowSeconds)))
+        config.hostWindowSeconds = c.getDouble("hostWindowSeconds", config.hostWindowSeconds)
         config.maxConnected = c.getInt("maxConnected", config.maxConnected)
         config.maxPending = c.getInt("maxPending", config.maxPending)
         config.maxPendingPerAddress = c.getInt("maxPendingPerAddress", config.maxPendingPerAddress)

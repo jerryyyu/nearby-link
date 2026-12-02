@@ -21,6 +21,7 @@
   "files": [
     "dist/",
     "ios/Sources/",
+    "ios/Tests/",
     "Package.swift",
     "CapacitorNearbyLink.podspec",
     "SECURITY.md"
@@ -37,11 +38,13 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "check:esm": "node scripts/check-esm.mjs",
     "lint": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "swift:build": "swift build",
     "swift:test": "swift test",
-    "prepublishOnly": "npm run build"
+    "check:pack": "sh scripts/check-pack.sh",
+    "prepack": "npm run build"
   },
   "capacitor": {
     "ios": {

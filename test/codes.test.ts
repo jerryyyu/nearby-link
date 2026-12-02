@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_ALPHABET, DEFAULT_CODE_FORMAT, codeBits, isCode, newCode, normalizeCode } from "../src/index";
+import { DEFAULT_ALPHABET, DEFAULT_CODE_FORMAT, codeBits, isCode, newCode, normalizeCode } from "../src/index.js";
 
 describe("pairing codes", () => {
   it("are drawn from the format's alphabet at its length", () => {
@@ -38,5 +38,13 @@ describe("pairing codes", () => {
   it("count their bits", () => {
     expect(codeBits()).toBe(30);
     expect(codeBits({ alphabet: DEFAULT_ALPHABET, length: 5 })).toBe(25);
+  });
+
+  it("refuse a format the native side would not accept", () => {
+    for (const bad of [{ alphabet: "AAB", length: 4 }, { alphabet: "ABÉ", length: 4 }, { alphabet: "AB C", length: 4 },
+      { alphabet: "abc", length: 4 }, { alphabet: "AB\u0001", length: 4 }, { alphabet: "ABC", length: 0 }]) {
+      expect(() => newCode(bad), JSON.stringify(bad)).toThrow();
+    }
+    expect(newCode({ alphabet: "!#$%", length: 3 })).toHaveLength(3);
   });
 });

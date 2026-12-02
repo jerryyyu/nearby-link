@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, isUpkeep, parseHello, parseObject, utf8Bytes } from "../src/index";
+import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, isUpkeep, parseHello, parseObject, utf8Bytes } from "../src/index.js";
 
 describe("the session frames", () => {
   it("are fixed texts (part of the wire format)", () => {

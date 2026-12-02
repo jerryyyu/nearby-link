@@ -14,6 +14,9 @@ protects, how, and where it stops. **It has not been independently audited.**
    user name or code.
 2. **Key.** Both ends derive a 32-byte key:
    `PBKDF2-HMAC-SHA256(password = code upper-cased, salt, iterations = 150,000 by default)`.
+   The configured iterations must lie between 10,000 and 2,000,000. Keys
+   are derived off the engine's queue, so a slow derivation never holds up
+   a live link.
    The joiner reads the salt from the TXT record. The code itself never
    crosses the network.
 3. **Handshake.** Each link is TCP, then TLS 1.2 restricted to the single
@@ -34,12 +37,18 @@ protects, how, and where it stops. **It has not been independently audited.**
 - **Online guessing.** Every failed handshake tests one guess. The host
   allows at most 4 handshakes in flight in total and 2 per remote address,
   makes an address that just failed wait 1 s before its next handshake, and
-  drops a handshake not finished within 5 s. A joiner tries at most 8 hosts
-  per look. With the default 6-symbol code from a 32-symbol alphabet
+  drops a handshake not finished within 5 s. With the default 6-symbol code
+  from a 32-symbol alphabet
   (30 bits), exhausting the space online would take years at the rates the
   limits allow from one address.
 - **Wrong hosts.** A joiner tries several advertised hosts at once; only the
   one whose key matches finishes its handshake, and the rest are cancelled.
+- **A spoofed Wi-Fi host during a move.** When a link that runs over
+  peer-to-peer Wi-Fi sees its host on the access point's network, it makes
+  a new link there first. The salt that identifies the host is public, so
+  anyone on that network can advertise it; the old link is dropped only
+  after the new link's handshake has authenticated, and a move that fails
+  leaves the working link alone.
 - **The page.** On iOS the page (which may be remote web content) can pass
   only a code and text. The service type, protocol version, PSK identity and
   code format come from the native app's Capacitor config. Events carry
@@ -80,6 +89,16 @@ protects, how, and where it stops. **It has not been independently audited.**
   slots or flood it with connection attempts, delaying or blocking joins. It
   can also jam the radio. The limits bound the damage per address; they do
   not prevent it.
+- **Bonjour flooding of a joiner.** Anyone on the network can advertise
+  services of your type with a valid version and a random salt. A joiner
+  cannot tell them from the real host until it has derived a key for each
+  and tried its handshake. It tries the host it last linked to first, the
+  rest in random order, at most 4 at a time, and keeps starting tries until
+  its look's deadline (12 s, or 4 s for a resume) rather than stopping after
+  a fixed number. A flood therefore slows a first join and can make it run
+  out of time, and costs the joiner CPU for each key it derives, but cannot
+  push the real host out of every look. A resume to a host it already knows
+  goes to that host first.
 - **Remote address as device id.** The host's `device` id is per remote
   address, which is reused and can be spoofed on a local network. Use it to
   label logs, never to authorize.
@@ -88,6 +107,10 @@ protects, how, and where it stops. **It has not been independently audited.**
   becomes plausible for a determined attacker who rotates addresses; pick the
   length for your threat model. `codeBits()` (TypeScript) and
   `NearbyLinkConfig.codeBits` (Swift) report the entropy.
+- **Codes are transient pairing credentials.** A code authenticates the
+  devices in one session for as long as that session lasts. Make a new code
+  for every hosted session, show it only to the people joining, and never
+  reuse it as a long-term secret.
 - **Codes must be random.** Generate them with `newCode()` (which uses
   `crypto.getRandomValues`) or `NearbyKey.newCode` (which uses
   `SecRandomCopyBytes`); never from `Math.random`, a counter or user input.
