@@ -8,7 +8,7 @@
 // last link may have lost (ResendPolicy).
 import { type Clock, type PauseWatch, pauseWatch, realClock } from "./clock";
 import { frameType, silentLogger, spread, type Logger } from "./log";
-import { HELLO, KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, limitsWith, utf8Bytes, type Json, type Limits } from "./protocol";
+import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, limitsWith, utf8Bytes, type Json, type Limits } from "./protocol";
 import type { JoinLink, LinkState, NearbyTransport } from "./transport";
 
 type Handler<E> = ((ev: E) => void) | null;
@@ -525,7 +525,9 @@ export class NearbyClient {
       this.say("out: refused by the outbound filter or the frame limit");
       return;
     }
-    if (text === PING_TEXT || text === PONG_TEXT || text === KEEPALIVE_TEXT || frameType(text) === HELLO) {
+    // a further hello (after a first look, say) is the app's to send; the
+    // link's upkeep is not
+    if (text === PING_TEXT || text === PONG_TEXT || text === KEEPALIVE_TEXT) {
       this.say("out: the link's own frames are not the app's to send");
       return;
     }

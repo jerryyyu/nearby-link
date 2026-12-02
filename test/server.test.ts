@@ -2,7 +2,7 @@
 // may stay silent or unadmitted.
 import { describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText } from "../src/index";
-import { CODE, CounterTable } from "./harness";
+import { CODE, CounterTable, isOpen } from "./harness";
 
 async function rawPeer(t: CounterTable): Promise<{ peer: string; got: string[]; closed: () => boolean }> {
   const got: string[] = [];
@@ -129,5 +129,21 @@ describe("the host boundary", () => {
     await t.clock.advance(0.2);
     expect([a.closed(), b.closed()]).toEqual([true, false]);
     expect(t.server.refusedCounts.exception).toBe(1);
+  });
+});
+
+describe("hellos before admission", () => {
+  it("a link may send several hellos (a look, then a join) until the app admits it", async () => {
+    const t = new CounterTable();
+    const hellos: unknown[] = [];
+    const hello = t.server["handlers"].hello;
+    t.server["handlers"].hello = (peer, h) => { hellos.push(h.look); if (h.look !== true) hello(peer, h); };
+    await t.open();
+    const { c, frames } = t.client({ hello: () => ({ look: true }) });
+    await t.settle(() => isOpen(c));
+    c.send(helloText(1, { token: null }));
+    await t.settle(() => frames.length >= 2);
+    expect(hellos).toEqual([true, undefined]);
+    expect(frames.map((f) => JSON.parse(f).type)).toEqual(["welcome", "state"]);
   });
 });
