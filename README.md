@@ -6,6 +6,8 @@ find it over Bonjour (on the same Wi-Fi network, or over peer-to-peer Wi-Fi
 with no network at all) and join it with a short code. Each link carries
 ordered text frames over TLS keyed by that code.
 
+Used in production by [Sheng Ji – Play Tractor](https://apps.apple.com/app/id6833598710), where it runs local multiplayer tables with no internet connection.
+
 On top of the native link, a small TypeScript session layer keeps links
 honest: liveness pings, stuck-link detection, a keepalive for peer-to-peer
 radios, a resume handshake for reconnecting, at-most-once resend of a message

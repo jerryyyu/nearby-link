@@ -56,5 +56,13 @@
     "@types/node": "^24.19.4",
     "typescript": "~6.0.2",
     "vitest": "^4.1.10"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jerryyyu/nearby-link.git"
+  },
+  "homepage": "https://github.com/jerryyyu/nearby-link#readme",
+  "bugs": {
+    "url": "https://github.com/jerryyyu/nearby-link/issues"
   }
 }
