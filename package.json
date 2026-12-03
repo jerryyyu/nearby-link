@@ -44,7 +44,8 @@
     "swift:build": "swift build",
     "swift:test": "swift test",
     "check:pack": "sh scripts/check-pack.sh",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "prepare": "npm run build"
   },
   "capacitor": {
     "ios": {
