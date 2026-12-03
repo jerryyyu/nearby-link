@@ -323,8 +323,9 @@ public final class NearbyLinkEngine {
     /// The host link runs over peer-to-peer while the access point's Wi-Fi
     /// is up: a Wi-Fi-only browse looks for the same host for
     /// `Migration.lookSeconds`, and again every `Migration.lookAgainSeconds`
-    /// while the link stays on peer-to-peer. Once it is seen there, the link
-    /// is moved (once, Migration), make before break.
+    /// while the link stays on peer-to-peer. Once it is seen there, up to
+    /// `Migration.maxFailedEndpoints` distinct Wi-Fi endpoints are tried
+    /// make-before-break before staying peer-to-peer.
     private func watchForWifiHost() {
         guard links["host"] != nil, hostOverP2P, wifiUp, wifiBrowser == nil, !migration.done else { return }
         let params = NWParameters.tcp
@@ -336,14 +337,18 @@ public final class NearbyLinkEngine {
         debug("host link is peer-to-peer while Wi-Fi is up: looking for the host over Wi-Fi")
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             guard let self = self, self.session == session, self.wifiBrowser === browser else { return }
-            let found = results.first { r in
-                !self.triedWifiEndpoints.contains(r.endpoint)
-                    && Migration.sameHost(name: Self.serviceName(r.endpoint), salt: Self.salt(r), linkedName: name, linkedSalt: salt)
-                    && !r.interfaces.contains { LinkPath.isPeerToPeer($0.name) }
-            }
-            guard self.migration.shouldMove(peerToPeer: self.hostOverP2P, wifiUp: self.wifiUp, hostSeenOverWifi: found != nil),
-                  let result = found else { return }
-            self.triedWifiEndpoints.insert(result.endpoint)
+            guard let result = self.migration.selectWifiMove(
+                from: Array(results),
+                endpoint: { $0.endpoint },
+                name: { Self.serviceName($0.endpoint) },
+                salt: { Self.salt($0) },
+                isPeerToPeer: { $0.interfaces.contains { LinkPath.isPeerToPeer($0.name) } },
+                linkedName: name,
+                linkedSalt: salt,
+                peerToPeer: self.hostOverP2P,
+                wifiUp: self.wifiUp,
+                tried: &self.triedWifiEndpoints
+            ) else { return }
             self.stopWifiBrowse()
             self.startHandover(to: result.endpoint, salt: Self.salt(result), name: Self.serviceName(result.endpoint))
         }

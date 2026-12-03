@@ -94,7 +94,8 @@ final class HandoverTests: XCTestCase {
         rogue.stateUpdateHandler = { if case .ready = $0 { roguePort = rogue.port } }
         rogue.newConnectionHandler = { $0.start(queue: queue) }
         rogue.start(queue: queue)
-        XCTAssertTrue(wait(5) { roguePort != nil }, "rogue listener")
+        XCTAssertTrue(wait(5) { queue.sync { roguePort != nil } }, "rogue listener")
+        let boundRoguePort = try XCTUnwrap(queue.sync { roguePort })
         defer { rogue.cancel() }
 
         let real = try NWListener(using: NearbyLinkEngine.parameters(psk: realKey, identity: config.pskIdentity,
@@ -107,7 +108,8 @@ final class HandoverTests: XCTestCase {
             conn.start(queue: queue)
         }
         real.start(queue: queue)
-        XCTAssertTrue(wait(5) { realPort != nil }, "real listener")
+        XCTAssertTrue(wait(5) { queue.sync { realPort != nil } }, "real listener")
+        let boundRealPort = try XCTUnwrap(queue.sync { realPort })
         defer {
             real.cancel()
             queue.sync { for conn in accepted { conn.cancel() } }
@@ -119,7 +121,7 @@ final class HandoverTests: XCTestCase {
         joiner.testHostLink(code: code, connection: old)
 
         // first move hits the rogue endpoint: P2P stays up and retry budget stays open
-        let rogueEndpoint = NWEndpoint.url(try XCTUnwrap(URL(string: "wss://127.0.0.1:\(roguePort!.rawValue)/")))
+        let rogueEndpoint = NWEndpoint.url(try XCTUnwrap(URL(string: "wss://127.0.0.1:\(boundRoguePort.rawValue)/")))
         joiner.testHandover(to: rogueEndpoint, salt: salt)
         let rogueSettled = wait(10) {
             box.any(disconnected) || box.any { e, d in e == "debugLog" && (d["text"] as? String)?.contains("not made") == true }
@@ -130,7 +132,7 @@ final class HandoverTests: XCTestCase {
         XCTAssertFalse(joiner.testMigrationDone)
 
         // second move hits the real host: handshake authenticates, old P2P drops, handover is ready
-        let realEndpoint = NWEndpoint.url(try XCTUnwrap(URL(string: "wss://127.0.0.1:\(realPort!.rawValue)/")))
+        let realEndpoint = NWEndpoint.url(try XCTUnwrap(URL(string: "wss://127.0.0.1:\(boundRealPort.rawValue)/")))
         joiner.testHandover(to: realEndpoint, salt: salt)
         let moved = wait(10) { joiner.testHasReadyHandover && box.any(disconnected) }
         XCTAssertTrue(moved, "handover to the real host never completed: \(box.dump())")

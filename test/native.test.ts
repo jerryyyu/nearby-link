@@ -355,24 +355,58 @@ it("a throwing debugLog logger does not silence other loggers on the same plugin
   expect(seen).toEqual(["hello native"]);
 });
 
-it("a failed debugLog listener registration allows a later nativeTransport to retry", async () => {
+it("a failed debugLog listener registration retains earlier loggers and retries cleanly", async () => {
   const p = standIn();
-  const seen: string[] = [];
-  let failOnce = true;
+  const seen1: string[] = [];
+  const seen2: string[] = [];
+  const seen3: string[] = [];
+  let rejectFirst!: (err: Error) => void;
+  let attempts = 0;
   const orig = p.addListener.bind(p);
   p.addListener = (event: string, fn: (ev: Record<string, unknown>) => void) => {
-    if (event === "debugLog" && failOnce) {
-      failOnce = false;
-      return Promise.reject(new Error("transient"));
+    if (event === "debugLog") {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Promise((_res, rej) => { rejectFirst = rej; });
+      }
     }
     return orig(event, fn);
   };
-  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen.push(msg) });
+  // Two callers register while the first addListener promise is still pending.
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen1.push(msg) });
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen2.push(msg) });
+  expect(attempts).toBe(1);
+  rejectFirst(new Error("transient"));
   await tick();
-  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen.push(msg) });
+  // A third caller triggers retry; all three retained loggers must hear the next event once.
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen3.push(msg) });
   await tick();
-  p.emit("debugLog", { text: "after retry" });
-  expect(seen).toEqual(["after retry"]);
+  expect(attempts).toBe(2);
+  p.emit("debugLog", { text: "after async retry" });
+  expect(seen1).toEqual(["after async retry"]);
+  expect(seen2).toEqual(["after async retry"]);
+  expect(seen3).toEqual(["after async retry"]);
+});
+
+it("a synchronous debugLog addListener throw is contained, retains the logger, and retries", async () => {
+  const p = standIn();
+  const seen1: string[] = [];
+  const seen2: string[] = [];
+  let failSync = true;
+  const orig = p.addListener.bind(p);
+  p.addListener = (event: string, fn: (ev: Record<string, unknown>) => void) => {
+    if (event === "debugLog" && failSync) {
+      failSync = false;
+      throw new Error("sync failure");
+    }
+    return orig(event, fn);
+  };
+  expect(() => nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen1.push(msg) })).not.toThrow();
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen2.push(msg) });
+  await tick();
+  p.emit("debugLog", { text: "after sync retry" });
+  expect(seen1).toEqual(["after sync retry"]);
+  expect(seen2).toEqual(["after sync retry"]);
 });
 
 it("a join replaced in the microtask window after listener registration never calls plugin.join", async () => {

@@ -57,8 +57,14 @@ export interface NativeTransportOptions {
 
 /** The debugLog listener of each plugin, shared by every native transport
  *  made on it: one native listener however often a transport is made, and
- *  each distinct logger hears each line once. */
-const debugLoggers = new WeakMap<NearbyLinkPlugin, Set<Logger>>();
+ *  each distinct logger hears each line once. The logger set persists across
+ *  registration retries so callers registered before a failed attempt still
+ *  hear lines once registration succeeds. */
+interface DebugLogState {
+  loggers: Set<Logger>;
+  registered: boolean;
+}
+const debugLogStates = new WeakMap<NearbyLinkPlugin, DebugLogState>();
 
 /** The native transport, or null outside a native app (or in one that does
  *  not register the plugin). */
@@ -67,23 +73,31 @@ export function nativeTransport(opts: NativeTransportOptions = {}): NearbyTransp
   const p = opts.plugin ?? NearbyLink;
   const log = opts.log ?? silentLogger;
   if (opts.log) {
-    let loggers = debugLoggers.get(p);
-    if (!loggers) {
-      const set = (loggers = new Set());
-      debugLoggers.set(p, set);
-      void Promise.resolve(p.addListener("debugLog", (ev) => {
-        for (const l of set) {
-          try {
-            l("native", ev.text);
-          } catch {
-            // a throwing logger must not silence the others
-          }
-        }
-      })).catch(() => {
-        if (debugLoggers.get(p) === set) debugLoggers.delete(p);
-      });
+    let state = debugLogStates.get(p);
+    if (!state) {
+      state = { loggers: new Set(), registered: false };
+      debugLogStates.set(p, state);
     }
-    loggers.add(opts.log);
+    state.loggers.add(opts.log);
+    if (!state.registered) {
+      state.registered = true;
+      const current = state;
+      try {
+        void Promise.resolve(p.addListener("debugLog", (ev) => {
+          for (const l of current.loggers) {
+            try {
+              l("native", ev.text);
+            } catch {
+              // a throwing logger must not silence the others
+            }
+          }
+        })).catch(() => {
+          current.registered = false;
+        });
+      } catch {
+        current.registered = false;
+      }
+    }
   }
   return pluginTransport(p, deviceSession, log);
 }

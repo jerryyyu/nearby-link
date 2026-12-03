@@ -53,3 +53,5 @@ format (see README, "Wire protocol") is a major version.
 
 ## 0.1.0
 - iOS privacy manifest (`PrivacyInfo.xcprivacy`): no tracking, no collected data; declares the system-boot-time API (reason 35F9.1) used for monotonic link timers. Shipped through SwiftPM resources and a CocoaPods resource bundle.
+- Wi-Fi handover hardening: failed Wi-Fi handover endpoints are skipped and up to 4 distinct endpoints are tried per peer-to-peer link before staying peer-to-peer.
+- Native `debugLog` listener fan-out isolates throwing loggers and preserves registered loggers across asynchronous or synchronous registration retries.

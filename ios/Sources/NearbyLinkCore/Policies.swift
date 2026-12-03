@@ -164,6 +164,32 @@ public struct Migration {
         return false
     }
 
+    /// Selects the next untried Wi-Fi candidate matching the linked host and
+    /// transitions migration state (`shouldMove`) in one step, recording the
+    /// selected endpoint in `tried` so it is not retried after a failure.
+    public mutating func selectWifiMove<Item, Endpoint: Hashable>(
+        from items: [Item],
+        endpoint: (Item) -> Endpoint,
+        name: (Item) -> String?,
+        salt: (Item) -> String?,
+        isPeerToPeer: (Item) -> Bool,
+        linkedName: String?,
+        linkedSalt: String?,
+        peerToPeer: Bool,
+        wifiUp: Bool,
+        tried: inout Set<Endpoint>
+    ) -> Item? {
+        let found = items.first { item in
+            !tried.contains(endpoint(item))
+                && Self.sameHost(name: name(item), salt: salt(item), linkedName: linkedName, linkedSalt: linkedSalt)
+                && !isPeerToPeer(item)
+        }
+        guard shouldMove(peerToPeer: peerToPeer, wifiUp: wifiUp, hostSeenOverWifi: found != nil),
+              let result = found else { return nil }
+        tried.insert(endpoint(result))
+        return result
+    }
+
     /// Whether a timer's browser is the Wi-Fi browse still running: one
     /// already ended (released, so nil) is not, though nil === nil.
     public static func isCurrentBrowse(_ browser: AnyObject?, _ current: AnyObject?) -> Bool {

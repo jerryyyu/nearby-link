@@ -51,7 +51,10 @@ protects, how, and where it stops. **It has not been independently audited.**
   leaves the working link alone. Failed Wi-Fi endpoints are skipped, and at
   most 4 distinct endpoints are tried per peer-to-peer link so a single
   spoofed advertisement cannot pin the link off Wi-Fi while a flood cannot
-  drive a handshake loop.
+  drive a handshake loop. Four or more spoofed advertisements with distinct
+  names can still keep the link on peer-to-peer until the next link comes up;
+  that affects availability only and does not weaken confidentiality or
+  authentication.
 - **The page.** On iOS the page (which may be remote web content) can pass
   only a code and text. The service type, protocol version, PSK identity and
   code format come from the native app's Capacitor config. Events carry
