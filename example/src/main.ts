@@ -4,6 +4,7 @@
 // shows to everyone.
 import {
   NearbyClient,
+  LINK_STATES,
   NearbyServer,
   isCode,
   nativeTransport,
@@ -11,6 +12,7 @@ import {
   normalizeCode,
   openNearbySettings,
   type LinkState,
+  type NearbyError,
   type NearbyTransport,
 } from "capacitor-nearby-link";
 
@@ -74,6 +76,24 @@ function parse(text: string): Wire | null {
   }
 }
 
+// States after which an attempt is over and its status line should stay put.
+const TERMINAL = new Set<LinkState>(["denied", "wifiOff", "notFound", "version", "ended", "failed"]);
+
+// The state a NearbyError carries (checked by shape, so a copy of the
+// library in another bundle still counts).
+function linkStateOf(err: unknown): LinkState | null {
+  const state = (err as Partial<NearbyError> | null)?.state;
+  return typeof state === "string" && (LINK_STATES as readonly string[]).includes(state) ? state : null;
+}
+
+// A status line remembers the state it shows, so a tap on a denial opens
+// Settings whatever the wording.
+function setStatus(id: string, text: string, state: LinkState | null = null): void {
+  const el = $(id);
+  el.textContent = text;
+  el.dataset.state = state ?? "";
+}
+
 const viaText = (p2p: boolean) => (p2p ? "peer-to-peer Wi-Fi" : "Wi-Fi network");
 
 function stateText(state: LinkState, detail?: string): string {
@@ -97,9 +117,10 @@ async function host(t: NearbyTransport): Promise<void> {
   const names = new Map<string, string>();
   const p2p = new Map<string, boolean>();
   let stopped = false;
+  let reported: LinkState | null = null;
   resetLinked();
   $("code").textContent = code;
-  $("host-status").textContent = "Starting…";
+  setStatus("host-status", "Starting…");
   show("hosting");
 
   const admitted = () => server.peerIds().filter((p) => server.isAdmitted(p));
@@ -110,12 +131,12 @@ async function host(t: NearbyTransport): Promise<void> {
   const status = () => {
     const peers = admitted();
     if (peers.length === 0) {
-      $("link-status").textContent = "Waiting for a phone…";
+      setStatus("link-status", "Waiting for a phone…");
       return;
     }
     const anyP2p = peers.some((p) => p2p.get(p));
     const n = peers.length === 1 ? "1 phone" : `${peers.length} phones`;
-    $("link-status").textContent = `● Linked to ${n} · ${viaText(anyP2p)}`;
+    setStatus("link-status", `● Linked to ${n} · ${viaText(anyP2p)}`);
   };
 
   const server = new NearbyServer({
@@ -152,8 +173,10 @@ async function host(t: NearbyTransport): Promise<void> {
       status();
     },
     state(state, detail) {
-      $("host-status").textContent = stateText(state, detail);
-      if (state !== "ready") $("link-status").textContent = stateText(state, detail);
+      if (stopped) return;
+      reported = state;
+      setStatus("host-status", stateText(state, detail), state);
+      if (state !== "ready") setStatus("link-status", stateText(state, detail), state);
     },
   });
 
@@ -173,29 +196,66 @@ async function host(t: NearbyTransport): Promise<void> {
 
   try {
     await server.start(t, code);
-    if (!stopped) $("host-status").textContent = stateText("ready");
+    if (!stopped && !(reported && TERMINAL.has(reported))) setStatus("host-status", stateText("ready"), "ready");
   } catch (err) {
-    $("host-status").textContent = `Could not host: ${(err as Error).message}`;
+    // a cancelled attempt says nothing; a typed state already shown stays
+    if (stopped || (reported && TERMINAL.has(reported))) return;
+    const state = linkStateOf(err);
+    if (state) {
+      reported = state;
+      const detail = (err as Error).message;
+      setStatus("host-status", stateText(state, detail === state ? undefined : detail), state);
+    } else {
+      setStatus("host-status", `Could not host: ${(err as Error).message}`);
+    }
   }
 }
 
 // Join
 
+let joinAttempt = 0;
+
+// The transport's join states, seen here even when they arrive after the
+// client has closed (the client stops forwarding them then).
+function watchJoin(t: NearbyTransport, onState: (state: LinkState, detail?: string) => void): NearbyTransport {
+  return {
+    host: (code, handlers) => t.host(code, handlers),
+    join: (code, handlers) => t.join(code, {
+      ...handlers,
+      state: (state, detail) => {
+        onState(state, detail);
+        handlers.state(state, detail);
+      },
+    }),
+  };
+}
+
 function join(t: NearbyTransport, code: string): void {
+  const attempt = ++joinAttempt;
+  const current = () => attempt === joinAttempt;
   const mine = new Set<string>();
+  let reported: LinkState | null = null;
+  let opened = false;
+  let closed = false;
   resetLinked();
-  $("join-status").textContent = "Looking for the host…";
+  setStatus("join-status", "Looking for the host…");
   ($("connect") as HTMLButtonElement).disabled = true;
 
-  const client = new NearbyClient(t, code, {
+  const onState = (state: LinkState, detail?: string) => {
+    if (!current() || opened) return;
+    // after the close, only a reason replaces the generic line
+    if (closed && !TERMINAL.has(state)) return;
+    reported = state;
+    setStatus("join-status", stateText(state, detail), state);
+  };
+  const client = new NearbyClient(watchJoin(t, onState), code, {
     hello: () => ({ name: "Guest" }),
-    onState: (state, detail) => {
-      $("join-status").textContent = stateText(state, detail);
-    },
   });
   client.onopen = () => {
+    if (!current()) return;
+    opened = true;
     client.setActive(true);
-    $("link-status").textContent = `● Linked to host · ${viaText(client.peerToPeer)}`;
+    setStatus("link-status", `● Linked to host · ${viaText(client.peerToPeer)}`);
     client.send(JSON.stringify({ type: "via", p2p: client.peerToPeer } satisfies Wire));
     show("linked");
   };
@@ -206,8 +266,10 @@ function join(t: NearbyTransport, code: string): void {
     else if (msg.type === "say" && typeof msg.text === "string" && !mine.has(msg.id)) addLine(msg.text, msg.from ?? "Host", false);
   };
   client.onclose = () => {
-    $("link-status").textContent = "Link closed";
-    $("join-status").textContent ||= "Link closed";
+    if (!current()) return;
+    closed = true;
+    if (opened) setStatus("link-status", "Link closed");
+    else if (!(reported && TERMINAL.has(reported))) setStatus("join-status", "Could not reach the host. Check the code and try again.");
     ($("connect") as HTMLButtonElement).disabled = !isCode(($("code-input") as HTMLInputElement).value);
   };
 
@@ -221,7 +283,10 @@ function join(t: NearbyTransport, code: string): void {
     addLine(text, "Me", true);
     client.send(JSON.stringify({ type: "say", id, text } satisfies Wire));
   };
-  leave = () => client.close();
+  leave = () => {
+    joinAttempt += 1;
+    client.close();
+  };
 }
 
 // Wiring
@@ -242,7 +307,7 @@ $("join").addEventListener("click", () => {
   const input = $("code-input") as HTMLInputElement;
   input.value = "";
   ($("connect") as HTMLButtonElement).disabled = true;
-  $("join-status").textContent = "";
+  setStatus("join-status", "");
   show("joining");
   input.focus();
 });
@@ -266,7 +331,7 @@ $("connect").addEventListener("click", () => {
 
 for (const status of [$("host-status"), $("join-status"), $("link-status")]) {
   status.addEventListener("click", () => {
-    if (status.textContent?.startsWith("Local Network is off")) openNearbySettings();
+    if (status.dataset.state === "denied") openNearbySettings();
   });
 }
 

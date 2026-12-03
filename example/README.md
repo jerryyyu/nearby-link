@@ -12,7 +12,8 @@ code in this checkout.
 
 ## What you need
 
-- A Mac with Xcode 16 or later and Node 20 or later.
+- A Mac with Xcode 16 or later and Node 22.12 or later (the Capacitor CLI
+  needs Node 22; Vite needs 20.19 or 22.12+).
 - Two iPhones (or iPads) on iOS 15 or later, with a USB cable or Wi-Fi
   pairing to the Mac.
 - An Apple developer account signed in to Xcode (Xcode > Settings >
