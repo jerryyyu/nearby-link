@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="dark" />
+    <title>Nearby Link</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main id="app">
+      <section id="home" class="screen">
+        <h1>Nearby&nbsp;Link</h1>
+        <p class="sub">No Wi-Fi. No cell. Just two phones.</p>
+        <button id="host" class="big primary">Host</button>
+        <button id="join" class="big">Join</button>
+        <p id="home-note" class="note"></p>
+      </section>
+
+      <section id="hosting" class="screen" hidden>
+        <p class="label">Code</p>
+        <p id="code" class="code"></p>
+        <p id="host-status" class="status"></p>
+        <button class="back">Cancel</button>
+      </section>
+
+      <section id="joining" class="screen" hidden>
+        <p class="label">Enter the code</p>
+        <input id="code-input" class="code-input" maxlength="6" autocomplete="off"
+               autocapitalize="characters" autocorrect="off" spellcheck="false" inputmode="text" />
+        <button id="connect" class="big primary" disabled>Join</button>
+        <p id="join-status" class="status"></p>
+        <button class="back">Cancel</button>
+      </section>
+
+      <section id="linked" class="screen linked" hidden>
+        <p id="link-status" class="status live"></p>
+        <button id="tap" class="tap"><span id="count">0</span><span class="tap-hint">tap</span></button>
+        <div class="quick">
+          <button data-say="👋">👋</button>
+          <button data-say="✈️">✈️</button>
+          <button data-say="🎉">🎉</button>
+          <button data-say="🃏">🃏</button>
+        </div>
+        <ol id="log" class="log"></ol>
+        <form id="say" class="say">
+          <input id="say-input" maxlength="80" placeholder="Message" autocomplete="off" />
+          <button type="submit">Send</button>
+        </form>
+        <button class="back">Leave</button>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

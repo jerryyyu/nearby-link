@@ -1,0 +1,25 @@
+{
+  "name": "nearby-link-demo",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Two iPhones, no network: host a session, join it with a code, exchange messages.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "vite build",
+    "sync": "vite build && cap sync ios",
+    "open": "cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8.6.0",
+    "@capacitor/ios": "^8.6.0",
+    "capacitor-nearby-link": "file:.."
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.6.0",
+    "typescript": "~6.0.2",
+    "vite": "^8.0.0"
+  }
+}
