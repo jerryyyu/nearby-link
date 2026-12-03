@@ -29,7 +29,7 @@ npm install github:jerryyyu/nearby-link
 npx cap sync ios
 ```
 
-Pin a release with a tag, for example `github:jerryyyu/nearby-link#0.1.0`.
+To pin a reviewed revision, add its full commit SHA: `github:jerryyyu/nearby-link#<commit-sha>`.
 
 Swift Package Manager is supported (`Package.swift`, product
 `CapacitorNearbyLink`); a podspec (`CapacitorNearbyLink`) is included for
