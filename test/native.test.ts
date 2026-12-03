@@ -345,6 +345,117 @@ it("a native transport made many times with one logger adds one debugLog listene
   return tick().then(() => expect(p.listeners.get("debugLog")?.size).toBe(1));
 });
 
+it("a throwing debugLog logger does not silence other loggers on the same plugin", async () => {
+  const p = standIn();
+  const seen: string[] = [];
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: () => { throw new Error("log bug"); } });
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen.push(msg) });
+  await tick();
+  p.emit("debugLog", { text: "hello native" });
+  expect(seen).toEqual(["hello native"]);
+});
+
+it("a failed debugLog listener registration retains earlier loggers and retries cleanly", async () => {
+  const p = standIn();
+  const seen1: string[] = [];
+  const seen2: string[] = [];
+  const seen3: string[] = [];
+  let rejectFirst!: (err: Error) => void;
+  let attempts = 0;
+  const orig = p.addListener.bind(p);
+  p.addListener = (event: string, fn: (ev: Record<string, unknown>) => void) => {
+    if (event === "debugLog") {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Promise((_res, rej) => { rejectFirst = rej; });
+      }
+    }
+    return orig(event, fn);
+  };
+  // Two callers register while the first addListener promise is still pending.
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen1.push(msg) });
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen2.push(msg) });
+  expect(attempts).toBe(1);
+  rejectFirst(new Error("transient"));
+  await tick();
+  // A third caller triggers retry; all three retained loggers must hear the next event once.
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen3.push(msg) });
+  await tick();
+  expect(attempts).toBe(2);
+  p.emit("debugLog", { text: "after async retry" });
+  expect(seen1).toEqual(["after async retry"]);
+  expect(seen2).toEqual(["after async retry"]);
+  expect(seen3).toEqual(["after async retry"]);
+});
+
+it("a synchronous debugLog addListener throw is contained, retains the logger, and retries", async () => {
+  const p = standIn();
+  const seen1: string[] = [];
+  const seen2: string[] = [];
+  let failSync = true;
+  const orig = p.addListener.bind(p);
+  p.addListener = (event: string, fn: (ev: Record<string, unknown>) => void) => {
+    if (event === "debugLog" && failSync) {
+      failSync = false;
+      throw new Error("sync failure");
+    }
+    return orig(event, fn);
+  };
+  expect(() => nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen1.push(msg) })).not.toThrow();
+  nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log: (_tag, msg) => seen2.push(msg) });
+  await tick();
+  p.emit("debugLog", { text: "after sync retry" });
+  expect(seen1).toEqual(["after sync retry"]);
+  expect(seen2).toEqual(["after sync retry"]);
+});
+
+it("a join replaced in the microtask window after listener registration never calls plugin.join", async () => {
+  for (let hops = 0; hops <= 6; hops++) {
+    const calls: string[] = [];
+    let resolveThird: (() => void) | null = null;
+    let count = 0;
+    const plugin = {
+      addListener() {
+        count += 1;
+        if (count === 3) {
+          return new Promise<{ remove: () => Promise<void> }>((res) => {
+            resolveThird = () => res({ remove: () => Promise.resolve() });
+          });
+        }
+        return Promise.resolve({ remove: () => Promise.resolve() });
+      },
+      host({ code }: { code: string }) { calls.push(`host:${code}`); return Promise.resolve(); },
+      join({ code }: { code: string }) { calls.push(`join:${code}`); return Promise.resolve(); },
+      stop() { calls.push("stop"); return Promise.resolve(); },
+      send() { return Promise.resolve(); },
+      close() { return Promise.resolve(); },
+      openSettings() { return Promise.resolve(); },
+    } as unknown as NearbyLinkPlugin;
+    const t = pluginTransport(plugin, { owner: 0 });
+    const oldJoin = t.join("OLD111", { message: () => {}, closed: () => {}, state: () => {} })
+      .catch((e: NearbyError) => e.message);
+    await Promise.resolve();
+    await Promise.resolve();
+    resolveThird!();
+    let pr = Promise.resolve();
+    for (let i = 0; i < hops; i++) pr = pr.then(() => {});
+    let replacedStarted = false;
+    void pr.then(() => {
+      replacedStarted = true;
+      calls.push("start:NEW222");
+      void t.host("NEW222", { peer: () => {}, message: () => {}, state: () => {} }).catch(() => {});
+    });
+    await tick();
+    await tick();
+    expect(replacedStarted).toBe(true);
+    expect(await oldJoin).toBe("replaced");
+    // once NEW222 has started, OLD111 must never invoke plugin.join
+    const startIdx = calls.indexOf("start:NEW222");
+    const oldJoinIdx = calls.indexOf("join:OLD111");
+    expect(oldJoinIdx === -1 || oldJoinIdx < startIdx).toBe(true);
+  }
+});
+
 describe("a replaced client's onclose", () => {
   const openClient = async (t: ReturnType<typeof transport>, p: ReturnType<typeof standIn>, clock: VirtualClock) => {
     const c = new NearbyClient(t, "K7Q2MX", { clock });

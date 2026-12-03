@@ -124,7 +124,13 @@ public struct Migration {
     public static let lookAgainSeconds: TimeInterval = 10
     /// How long one Wi-Fi look for the host runs.
     public static let lookSeconds: TimeInterval = 20
+    /// Distinct Wi-Fi endpoints tried after failed handovers on one
+    /// peer-to-peer link before staying peer-to-peer: one spoofed
+    /// advertisement cannot block a move to the real host, while a flood of
+    /// them still cannot drive a handshake loop.
+    public static let maxFailedEndpoints = 4
     public private(set) var done = false
+    public private(set) var failedEndpoints = 0
 
     public init() {}
 
@@ -132,13 +138,56 @@ public struct Migration {
     /// at all, or never tried Wi-Fi, so a later sight of it there is news,
     /// not the loop this guards against.
     public mutating func linkUp(peerToPeer: Bool, hostOffWifi: Bool = false) {
-        if !peerToPeer || hostOffWifi { done = false }
+        if !peerToPeer || hostOffWifi {
+            done = false
+            failedEndpoints = 0
+        }
     }
 
     public mutating func shouldMove(peerToPeer: Bool, wifiUp: Bool, hostSeenOverWifi: Bool) -> Bool {
         guard peerToPeer, wifiUp, hostSeenOverWifi, !done else { return false }
         done = true
         return true
+    }
+
+    /// A Wi-Fi handover attempt to one endpoint did not authenticate. Re-arms
+    /// migration while under `maxFailedEndpoints` so another distinct endpoint
+    /// can be tried; once the budget is spent, `done` stays true.
+    @discardableResult
+    public mutating func attemptFailed() -> Bool {
+        failedEndpoints += 1
+        if failedEndpoints < Self.maxFailedEndpoints {
+            done = false
+            return true
+        }
+        done = true
+        return false
+    }
+
+    /// Selects the next untried Wi-Fi candidate matching the linked host and
+    /// transitions migration state (`shouldMove`) in one step, recording the
+    /// selected endpoint in `tried` so it is not retried after a failure.
+    public mutating func selectWifiMove<Item, Endpoint: Hashable>(
+        from items: [Item],
+        endpoint: (Item) -> Endpoint,
+        name: (Item) -> String?,
+        salt: (Item) -> String?,
+        isPeerToPeer: (Item) -> Bool,
+        linkedName: String?,
+        linkedSalt: String?,
+        peerToPeer: Bool,
+        wifiUp: Bool,
+        tried: inout Set<Endpoint>
+    ) -> Item? {
+        let found = items.first { item in
+            !tried.contains(endpoint(item))
+                && Self.sameHost(name: name(item), salt: salt(item), linkedName: linkedName, linkedSalt: linkedSalt)
+                && !isPeerToPeer(item)
+        }
+        guard shouldMove(peerToPeer: peerToPeer, wifiUp: wifiUp, hostSeenOverWifi: found != nil),
+              let result = found else { return nil }
+        tried.insert(endpoint(result))
+        return result
     }
 
     /// Whether a timer's browser is the Wi-Fi browse still running: one

@@ -139,6 +139,9 @@ public final class NearbyLinkEngine {
     /// The host link runs over peer-to-peer Wi-Fi.
     private var hostOverP2P = false
     private var migration = Migration()
+    /// Wi-Fi endpoints already tried for a move on the current peer-to-peer
+    /// host link, so a failed or spoofed endpoint is never retried.
+    private var triedWifiEndpoints: Set<NWEndpoint> = []
     /// While the host link is on peer-to-peer and Wi-Fi is up: a short
     /// Wi-Fi-only browse for the same host.
     private var wifiBrowser: NWBrowser?
@@ -320,8 +323,9 @@ public final class NearbyLinkEngine {
     /// The host link runs over peer-to-peer while the access point's Wi-Fi
     /// is up: a Wi-Fi-only browse looks for the same host for
     /// `Migration.lookSeconds`, and again every `Migration.lookAgainSeconds`
-    /// while the link stays on peer-to-peer. Once it is seen there, the link
-    /// is moved (once, Migration), make before break.
+    /// while the link stays on peer-to-peer. Once it is seen there, up to
+    /// `Migration.maxFailedEndpoints` distinct Wi-Fi endpoints are tried
+    /// make-before-break before staying peer-to-peer.
     private func watchForWifiHost() {
         guard links["host"] != nil, hostOverP2P, wifiUp, wifiBrowser == nil, !migration.done else { return }
         let params = NWParameters.tcp
@@ -333,12 +337,18 @@ public final class NearbyLinkEngine {
         debug("host link is peer-to-peer while Wi-Fi is up: looking for the host over Wi-Fi")
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             guard let self = self, self.session == session, self.wifiBrowser === browser else { return }
-            let found = results.first { r in
-                Migration.sameHost(name: Self.serviceName(r.endpoint), salt: Self.salt(r), linkedName: name, linkedSalt: salt)
-                    && !r.interfaces.contains { LinkPath.isPeerToPeer($0.name) }
-            }
-            guard self.migration.shouldMove(peerToPeer: self.hostOverP2P, wifiUp: self.wifiUp, hostSeenOverWifi: found != nil),
-                  let result = found else { return }
+            guard let result = self.migration.selectWifiMove(
+                from: Array(results),
+                endpoint: { $0.endpoint },
+                name: { Self.serviceName($0.endpoint) },
+                salt: { Self.salt($0) },
+                isPeerToPeer: { $0.interfaces.contains { LinkPath.isPeerToPeer($0.name) } },
+                linkedName: name,
+                linkedSalt: salt,
+                peerToPeer: self.hostOverP2P,
+                wifiUp: self.wifiUp,
+                tried: &self.triedWifiEndpoints
+            ) else { return }
             self.stopWifiBrowse()
             self.startHandover(to: result.endpoint, salt: Self.salt(result), name: Self.serviceName(result.endpoint))
         }
@@ -366,7 +376,7 @@ public final class NearbyLinkEngine {
         guard let hostLink = links["host"] else { return }
         guard let saltText = salt, let saltData = Data(base64Encoded: saltText),
               saltData.count == NearbyKey.saltBytes else {
-            debug("Wi-Fi link to the host not made (no usable salt): staying peer-to-peer")
+            handoverAttemptFailed(for: hostLink, reason: "no usable salt")
             return
         }
         handoverSeq += 1
@@ -379,9 +389,23 @@ public final class NearbyLinkEngine {
         deriveKey(code: code, salt: saltData) { [weak self] psk in
             guard let self = self, self.session == session, self.handoverSeq == seq, self.links["host"] === hostLink else { return }
             guard let psk = psk else {
-                return self.debug("Wi-Fi link to the host not made (no key): staying peer-to-peer")
+                return self.handoverAttemptFailed(for: hostLink, reason: "no key")
             }
             self.connectHandover(to: endpoint, psk: psk, hostLink: hostLink, code: code, name: name, salt: saltText)
+        }
+    }
+
+    /// A handover attempt failed before authenticating: keep the live
+    /// peer-to-peer link and, while within the retry cap, keep watching for
+    /// another distinct Wi-Fi endpoint.
+    private func handoverAttemptFailed(for hostLink: Link, reason: String?) {
+        guard links["host"] === hostLink else { return }
+        let suffix = reason.map { " (\($0))" } ?? ""
+        if migration.attemptFailed() {
+            debug("Wi-Fi link to the host not made\(suffix): staying peer-to-peer")
+            watchForWifiHost()
+        } else {
+            debug("Wi-Fi link to the host not made\(suffix): staying peer-to-peer (retry limit reached)")
         }
     }
 
@@ -414,7 +438,7 @@ public final class NearbyLinkEngine {
             case .failed, .cancelled:
                 if self.handoverTry === link {
                     self.handoverTry = nil
-                    self.debug("Wi-Fi link to the host not made: staying peer-to-peer")
+                    self.handoverAttemptFailed(for: hostLink, reason: nil)
                 } else if self.handover?.link === link {
                     self.handover = nil
                 } else if self.links["host"] === link {
@@ -442,6 +466,7 @@ public final class NearbyLinkEngine {
         lastHostSalt = h.salt
         let via = link.connection.currentPath?.availableInterfaces.first
         hostOverP2P = LinkPath.isPeerToPeer(via?.name)
+        triedWifiEndpoints.removeAll()
         migration.linkUp(peerToPeer: hostOverP2P)
         debug("host link up via \(via?.name ?? "?") (the Wi-Fi link made before the move)")
         emitPeer("host", "connected", via: hostOverP2P ? "p2p" : "wifi")
@@ -628,6 +653,7 @@ public final class NearbyLinkEngine {
                 self.lastHostSalt = salt
                 let via = connection.currentPath?.availableInterfaces.first
                 self.hostOverP2P = LinkPath.isPeerToPeer(via?.name)
+                self.triedWifiEndpoints.removeAll()
                 // a look that did not fall back from Wi-Fi never tried it: the
                 // link it made may move once Wi-Fi is back
                 self.migration.linkUp(peerToPeer: self.hostOverP2P, hostOffWifi: self.fellBackUnseen || !self.fellBack)
@@ -1008,6 +1034,7 @@ public final class NearbyLinkEngine {
         fellBack = false
         fellBackUnseen = false
         hostOverP2P = false
+        triedWifiEndpoints.removeAll()
         stopWifiBrowse()
         // a ready Wi-Fi link made for a move stays for the page's resume
         // (it expires on its own); one still being made ends here
@@ -1175,5 +1202,7 @@ extension NearbyLinkEngine {
     }
 
     var testHasHostLink: Bool { queue.sync { links["host"] != nil } }
+    var testHasReadyHandover: Bool { queue.sync { handover != nil } }
+    var testMigrationDone: Bool { queue.sync { migration.done } }
 }
 #endif
