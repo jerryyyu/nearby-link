@@ -121,13 +121,25 @@ async function register(op: Operation, adds: (() => Promise<Listener> | Listener
  *  only: the plugin is not stopped), and a host still starting rejects. */
 export function pluginTransport(p: NearbyLinkPlugin, session: PluginSession, log: Logger = silentLogger): NearbyTransport {
   const plugin = ownerOf(p);
-  /** Makes `op` the plugin's operation, then tells the one it replaced. */
+  /** Makes a new operation the plugin's. The one it replaced is told in a
+   *  later microtask, once the caller has bound the new operation: its
+   *  caller's close callback may start yet another operation, which must
+   *  find this one complete. A callback that throws is contained, so it
+   *  never strands the operation that replaced it. */
   const begin = (superseded: () => void): Operation => {
     session.owner += 1;
     const op: Operation = { listeners: [], released: false, superseded };
     const previous = plugin.current;
     plugin.current = op;
-    previous?.superseded();
+    if (previous) {
+      void Promise.resolve().then(() => {
+        try {
+          previous.superseded();
+        } catch (e) {
+          log("native", `a replaced session's callback threw: ${String(e)}`);
+        }
+      });
+    }
     return op;
   };
   /** The plugin's session ends with this operation, while it owns it. */
@@ -231,8 +243,14 @@ export function pluginTransport(p: NearbyLinkPlugin, session: PluginSession, log
         release(op);
         signal?.removeEventListener("abort", aborted);
         stopIfOwner(op);
-        if (open) handlers.closed();
-        else settle!.fail(why);
+        if (!open) return settle!.fail(why);
+        try {
+          handlers.closed();
+        } catch (e) {
+          // the app's close callback must not break the plugin's events or
+          // the operation that replaced this one
+          log("native", `closed callback threw: ${String(e)}`);
+        }
       };
       const closed = () => end(new NearbyError("failed", "closed"));
       const aborted = () => end(new NearbyError("failed", "aborted"));

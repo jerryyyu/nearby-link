@@ -231,7 +231,9 @@ TypeScript options (`protocolVersion` on `NearbyServerOptions` and
 
 - **One session at a time** per device: a new `host` or `join` ends the last.
   The session it replaced is told so, once, through any transport on the
-  same plugin: a join still connecting rejects (`failed`, "replaced") and a
+  same plugin, in a microtask after the new one is in place (so its
+  `onclose` may start yet another session, and an `onclose` that throws
+  strands nothing): a join still connecting rejects (`failed`, "replaced") and a
   linked one reports closed, on this side only. Its handle is then inert:
   closing or stopping it, or a send of it failing late, never touches the
   newer session.

@@ -2,7 +2,7 @@
 // the host closed ends the plugin's session, a host link passes the opaque
 // device id through, a replaced join never touches the join that replaced
 // it, and asynchronous send failures and native refusals reach the host.
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { NearbyLinkPlugin } from "../src/definitions.js";
 import { DEFAULT_LIMITS, NearbyClient, NearbyError, nativeTransport, pluginTransport, type PluginSession } from "../src/index.js";
 import { VirtualClock } from "../src/testing.js";
@@ -127,8 +127,10 @@ for (const [name, second] of [
     const got: string[] = [];
     const before = p.stops;
     const fresh = second(p, first).join("K7Q2MX", { message: (t) => got.push(t), closed: () => {}, state: () => {} });
-    expect(firstClosed).toBe(1);
+    // told once the replacement is bound, in a later microtask
+    expect(firstClosed).toBe(0);
     await tick();
+    expect(firstClosed).toBe(1);
     p.emit("peer", { peer: "host", state: "connected" });
     await fresh;
     oldLink.close();
@@ -341,4 +343,80 @@ it("a native transport made many times with one logger adds one debugLog listene
   const log = () => {};
   for (let i = 0; i < 5; i++) nativeTransport({ plugin: p as unknown as NearbyLinkPlugin, log });
   return tick().then(() => expect(p.listeners.get("debugLog")?.size).toBe(1));
+});
+
+describe("a replaced client's onclose", () => {
+  const openClient = async (t: ReturnType<typeof transport>, p: ReturnType<typeof standIn>, clock: VirtualClock) => {
+    const c = new NearbyClient(t, "K7Q2MX", { clock });
+    await tick();
+    p.emit("peer", { peer: "host", state: "connected" });
+    await tick();
+    expect(c.readyState).toBe(NearbyClient.OPEN);
+    return c;
+  };
+
+  it("that reconnects at once leaves the newest client open and receiving, and the one in between retired", async () => {
+    const p = standIn();
+    const t = transport(p);
+    const clock = new VirtualClock();
+    const first = await openClient(t, p, clock);
+    let newest: NearbyClient | null = null;
+    const got: string[] = [];
+    first.onclose = () => {
+      newest = new NearbyClient(t, "K7Q2MX", { clock });
+      newest.onmessage = (ev) => got.push(ev.data as string);
+    };
+    const between = new NearbyClient(t, "K7Q2MX", { clock });
+    let betweenClosed = 0;
+    between.onclose = () => { betweenClosed += 1; };
+    await tick();
+    await tick();
+    expect(first.readyState).toBe(NearbyClient.CLOSED);
+    expect(newest).not.toBeNull();
+    const c = newest! as NearbyClient;
+    expect(between.readyState).toBe(NearbyClient.CLOSED);
+    expect(betweenClosed).toBe(1);
+    // only the newest join's listeners are left
+    expect(live(p)).toBe(3);
+    const stops = p.stops;
+    p.emit("peer", { peer: "host", state: "connected" });
+    await tick();
+    expect(c.readyState).toBe(NearbyClient.OPEN);
+    p.emit("message", { peer: "host", text: '{"type":"x"}' });
+    expect(got).toEqual(['{"type":"x"}']);
+    expect(p.stops).toBe(stops);
+    c.close();
+    expect(live(p)).toBe(0);
+    expect(p.stops).toBe(stops + 1);
+  });
+
+  it("that throws does not strand the client that replaced it", async () => {
+    const p = standIn();
+    const t = transport(p);
+    const clock = new VirtualClock();
+    const first = await openClient(t, p, clock);
+    first.onclose = () => { throw new Error("app bug"); };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    process.on("uncaughtException", onUnhandled);
+    try {
+      const next = new NearbyClient(t, "K7Q2MX", { clock });
+      const got: string[] = [];
+      next.onmessage = (ev) => got.push(ev.data as string);
+      await tick();
+      expect(first.readyState).toBe(NearbyClient.CLOSED);
+      p.emit("peer", { peer: "host", state: "connected" });
+      await tick();
+      expect(next.readyState).toBe(NearbyClient.OPEN);
+      p.emit("message", { peer: "host", text: '{"type":"y"}' });
+      expect(got).toEqual(['{"type":"y"}']);
+      expect(live(p)).toBe(3);
+      await tick();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      process.off("uncaughtException", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+  });
 });
