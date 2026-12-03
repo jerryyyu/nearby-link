@@ -284,6 +284,8 @@ export function pluginTransport(p: NearbyLinkPlugin, session: PluginSession, log
       // replaced or aborted while its listeners were being added: it has
       // already rejected, and the newer operation owns the plugin
       if (done) await linked;
+      // replaced in the microtask before its superseded() notice ran
+      if (!live()) fail(new NearbyError("failed", "replaced"));
       log("native", `join attempt (${handlers.resume ? "resume" : "first look"})`);
       await p.join({ code, resume: handlers.resume === true }).catch(fail);
       await linked;
