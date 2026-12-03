@@ -22,10 +22,14 @@ frame size, rate limits, a versioned hello and admission.
 
 ## Install
 
+Not on npm yet; install straight from GitHub (npm builds it on install):
+
 ```sh
-npm install capacitor-nearby-link
+npm install github:jerryyyu/nearby-link
 npx cap sync ios
 ```
+
+Pin a release with a tag, for example `github:jerryyyu/nearby-link#0.1.0`.
 
 Swift Package Manager is supported (`Package.swift`, product
 `CapacitorNearbyLink`); a podspec (`CapacitorNearbyLink`) is included for
