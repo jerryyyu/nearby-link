@@ -89,7 +89,8 @@ final class PolicyTests: XCTestCase {
     }
 
     func testJoinPlanTriesTheLastHostFirst() {
-        let order = JoinPlan.ordered(["a", "b", "c"], name: { $0 }, prefer: "a")
+        let order = JoinPlan.ordered(["a", "b", "c"], name: { $0 }, salt: { _ in nil },
+                                     preferName: "a", preferSalt: nil, shuffle: { _ in })
         XCTAssertEqual(order.popLastCopy(), "a")
         XCTAssertEqual(order, ["b", "c", "a"])
         XCTAssertEqual(JoinPlan.findTimeout(resuming: true), 4)

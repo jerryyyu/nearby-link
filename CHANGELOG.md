@@ -20,3 +20,33 @@ format (see README, "Wire protocol") is a major version.
   at-most-once resend) and `NearbyServer` (host boundary: frame size, rate
   limits, hello and version check, admission, silence).
 - `FakeTransport` and `VirtualClock` for tests (`capacitor-nearby-link/testing`).
+
+### Fixed (before the first release, from the review in issue #1)
+- A host or join handle can no longer stop, deafen or close the session that
+  replaced it on the same transport: listeners, stop, close and late send
+  failures are scoped to the operation that made each handle. Ownership is
+  per plugin: a newer operation, through any transport on that plugin,
+  rejects a join still connecting or closes a linked one, exactly once; a
+  listener registration that fails part-way releases every registration,
+  including ones that resolve later.
+- A join aborts through `JoinHandlers.signal`; `NearbyClient.close()` and a
+  resume's link timeout during connecting now stop the native join and
+  release the screen wake lock.
+- A failed or spoofed Wi-Fi handover keeps the authenticated peer-to-peer link.
+- Key derivation runs off the engine's queue; `kdfIterations` is bounded to
+  10,000–2,000,000; a joiner tries its last host first and the rest in
+  random order until its look's deadline, with no fixed try limit.
+- The ESM build uses explicit `.js` specifiers and loads in Node.
+- The npm archive ships `ios/Tests/`, so its Swift package resolves.
+- Resend: dedup of the app's own retry is keyed by the policy's `idOf`
+  (nothing is dropped without it); the resume's answer is judged against
+  the latest context frame that came with it; a resume holds at most
+  `EARLY_FRAMES_MAX` frames before the answer.
+- `NearbyServer` serves links that come up before `host()` resolves, closes
+  the native link before calling `gone`, and does not count the backlog
+  after the host page's own pause against a link's rates.
+- The engine times its spacing, deadlines and away windows on a monotonic
+  clock, drops incomplete or oversize messages, sends coarse error details to
+  the page unless `debugLog` is on, and clears listener and browser handlers
+  before cancelling them. Code formats are checked the same way on both sides
+  (printable ASCII, distinct symbols; codes trimmed before matching).

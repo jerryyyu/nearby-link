@@ -6,13 +6,13 @@ find it over Bonjour (on the same Wi-Fi network, or over peer-to-peer Wi-Fi
 with no network at all) and join it with a short code. Each link carries
 ordered text frames over TLS keyed by that code.
 
-Used in production by [Sheng Ji – Play Tractor](https://apps.apple.com/app/id6833598710), where it runs local multiplayer tables with no internet connection.
+Extracted from the local multiplayer transport used in production by [Sheng Ji – Play Tractor](https://apps.apple.com/app/id6833598710), where it runs tables with no internet connection.
 
 On top of the native link, a small TypeScript session layer keeps links
 honest: liveness pings, stuck-link detection, a keepalive for peer-to-peer
-radios, a resume handshake for reconnecting, at-most-once resend of a message
-a dropped link may have lost, and a host-side boundary that enforces frame
-size, rate limits, a versioned hello and admission.
+radios, a resume handshake for reconnecting, at-most-once retransmission of a
+message a dropped link may have lost, and a host-side boundary that enforces
+frame size, rate limits, a versioned hello and admission.
 
 - **iOS 15+**: native implementation (Network.framework).
 - **Android**: not yet.
@@ -56,6 +56,9 @@ plugins: {
     pskIdentity: "my-app-v1",      // the TLS PSK identity
     protocolVersion: 1,            // advertised; joiners skip other versions
     codeLength: 6,                 // default 6 (30 bits)
+    // protocolVersion and the code format are also set on the TypeScript
+    // side (NearbyServerOptions/NearbyClientOptions.protocolVersion and the
+    // CodeFormat passed to newCode/normalizeCode): keep both sides equal
     // optional: codeAlphabet, kdfIterations, maxMessageBytes,
     // hostWindowSeconds, maxConnected, maxPending, maxPendingPerAddress,
     // debugLog, keepScreenAwake
@@ -65,7 +68,10 @@ plugins: {
 
 ## Quick example
 
-A host that echoes a counter, and a joiner that increments it.
+A host that keeps a counter, and a joiner that adds to it. Each `add`
+carries a request id, and the host applies an id once: a frame can be
+retransmitted after a reconnect (see `resend` below), and only the host can
+tell whether it already applied it.
 
 ```ts
 import { NearbyClient, NearbyServer, nativeTransport, newCode } from "capacitor-nearby-link";
@@ -76,6 +82,7 @@ if (!transport) throw new Error("nearby links need the iOS app");
 // Host
 const code = newCode();                         // show this to the people joining
 let count = 0;
+const applied = new Set<string>();              // request ids already counted
 const server = new NearbyServer({
   hello(peer, hello) {
     // check your own hello fields here, then admit (or server.end(peer))
@@ -83,7 +90,9 @@ const server = new NearbyServer({
     server.send(peer, JSON.stringify({ type: "count", count }));
   },
   message(peer, msg) {
-    if (msg.type !== "add") return;            // validate everything you accept
+    if (msg.type !== "add" || typeof msg.id !== "string") return; // validate everything you accept
+    if (applied.has(msg.id)) return;           // a retransmission: already counted
+    applied.add(msg.id);
     count += 1;
     for (const p of server.peerIds()) if (server.isAdmitted(p)) server.send(p, JSON.stringify({ type: "count", count }));
   },
@@ -98,7 +107,7 @@ const client = new NearbyClient(transport, typedCode, {
   hello: () => ({ name: "Ada" }),               // your hello fields
   onState: (state) => console.log("link:", state), // notFound, denied, wifiOff...
 });
-client.onopen = () => client.send(JSON.stringify({ type: "add" }));
+client.onopen = () => client.send(JSON.stringify({ type: "add", id: crypto.randomUUID() }));
 client.onmessage = (ev) => console.log("host says", ev.data);
 client.onclose = () => console.log("link gone: make a new NearbyClient to resume");
 ```
@@ -153,8 +162,17 @@ handlers.
 - `isResumeRefusal(text)`: the answer that means the resume cannot succeed;
   the client reports `state("failed", RESUME_REFUSED)` and closes.
 - `resend: { policy, store }`: send a message again, at most once, after a
-  resume, when the host's answer shows it never arrived (see `ResendPolicy`
+  resume, when the host's answer shows it is still owed (see `ResendPolicy`
   in `src/client.ts`). Keep one `ResendStore` per logical session.
+  This is **at-most-once retransmission, not exactly-once effects**: the
+  client judges "still owed" from the host's snapshot, and a host that
+  applies messages asynchronously can show as owed a message it is about to
+  apply. For any action that must not apply twice, put an application
+  request id in the message and have the host skip ids it has already
+  applied (as in the example above); give the policy `idOf` so the client
+  also drops the app's own retry of a message it has just sent again.
+  Without `idOf` the client drops nothing: two identical texts are two
+  messages.
 - `outbound(data)`: your allow-list; return `null` to send nothing.
 - `setActive(on)`: while active on a peer-to-peer link, a keepalive frame every 250 ms keeps the radio from dozing.
 - `clock`, `log`, `limits`, `keepalive`, `onState`.
@@ -169,7 +187,9 @@ to reconnect.
 `newCode(format?)`, `normalizeCode(raw, format?)`, `isCode(raw, format?)`,
 `codeBits(format?)`. The default format is 6 symbols of
 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no I, O, 0 or 1). Keep the TypeScript
-format and the native `codeLength`/`codeAlphabet` the same.
+format and the native `codeLength`/`codeAlphabet` the same. A code is a
+transient pairing credential for one session: make a new one for each
+hosted session, and do not reuse it as a password (see SECURITY.md).
 
 ### Limits
 
@@ -200,11 +220,26 @@ Two devices interoperate when they agree on all of these:
 
 The defaults (`_nearby-link._tcp`, `nearby-link-v1`, version 1) are this
 library's own. To talk to devices running an earlier build of your app that
-used the same stack, set those fields to the values that build uses.
+used the same stack, set those fields to the values that build uses, in both
+places they live: the native config (`serviceType`, `pskIdentity`,
+`protocolVersion`, `codeLength`, `codeAlphabet`, `kdfIterations`) and the
+TypeScript options (`protocolVersion` on `NearbyServerOptions` and
+`NearbyClientOptions`, which default to 1, and the `CodeFormat` you pass to
+`newCode` and `normalizeCode`, which defaults to 6 symbols).
 
 ## Behaviour worth knowing
 
 - **One session at a time** per device: a new `host` or `join` ends the last.
+  The session it replaced is told so, once, through any transport on the
+  same plugin, in a microtask after the new one is in place (so its
+  `onclose` may start yet another session, and an `onclose` that throws
+  strands nothing): a join still connecting rejects (`failed`, "replaced") and a
+  linked one reports closed, on this side only. Its handle is then inert:
+  closing or stopping it, or a send of it failing late, never touches the
+  newer session.
+- **Closing while connecting.** `NearbyClient.close()` (or a resume that gets
+  no link within `linkSeconds`) aborts the native join, which stops looking
+  and releases the screen wake lock (`JoinHandlers.signal`).
 - **Local Network prompt.** The first host or join shows the system alert.
   The engine holds a join's look while the alert is up, retries a listener
   made while it was up, and reports `denied` only once the denial persists
@@ -217,7 +252,10 @@ used the same stack, set those fields to the values that build uses.
 - **Peer-to-peer Wi-Fi.** With a Wi-Fi network up, a join looks there first
   and allows peer-to-peer (AWDL) after 2 s without a host. A link that came
   up over AWDL moves to the access point's Wi-Fi when the host shows up
-  there, once, making the new link before dropping the old one.
+  there, once, making the new link before dropping the old one. The old
+  link is dropped only after the new one's handshake has authenticated; a
+  move that fails, or an advertisement that only echoes the host's salt,
+  leaves the peer-to-peer link as it was.
 - **Network changes.** A regained path restarts a look on fresh endpoints.
 
 ## Limitations
@@ -228,7 +266,12 @@ used the same stack, set those fields to the values that build uses.
 - Star topology: joiners talk to the host, not to each other.
 - No delivery acknowledgements at the transport level; frames on one link
   arrive in order or the link ends. Use `resend` for the messages that must
-  survive a reconnect.
+  survive a reconnect, with request ids and host-side deduplication for any
+  that must not apply twice.
+- The host's message rate limit leaves out a backlog after the host page's
+  own pause of more than about 3 s (`PAUSE_SECONDS` plus a beat); a shorter
+  freeze can still deliver up to that many seconds of a joiner's messages at
+  once, so set `perSecond` with headroom over your app's real rate.
 - The security model is described in [SECURITY.md](SECURITY.md); it has not
   been independently audited.
 
@@ -236,7 +279,8 @@ used the same stack, set those fields to the values that build uses.
 
 ```sh
 npm install
-npm run lint && npm test && npm run build
+npm run lint && npm test && npm run build && npm run check:esm
+npm run check:pack            # the packed archive: SwiftPM describe + build, Node import
 swift test                    # core + a loopback test over real Bonjour/TLS on this Mac
 NEARBY_LINK_SKIP_LOOPBACK=1 swift test   # where multicast DNS is unavailable
 xcodebuild build -scheme CapacitorNearbyLink -destination 'generic/platform=iOS Simulator'

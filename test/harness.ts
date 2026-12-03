@@ -2,8 +2,8 @@
 // a joiner's {"type":"move","n":k} applies only when k is the current turn,
 // and every change is broadcast as {"type":"state","turn":t}. A hello with a
 // token the host never gave is refused with an error.
-import { NearbyClient, NearbyServer, newResendStore, parseObject, type NearbyClientOptions, type ResendPolicy, type ResendStore } from "../src/index";
-import { FakeTransport, VirtualClock } from "../src/testing";
+import { NearbyClient, NearbyServer, newResendStore, parseObject, type NearbyClientOptions, type ResendPolicy, type ResendStore } from "../src/index.js";
+import { FakeTransport, VirtualClock } from "../src/testing.js";
 
 export const CODE = "K7Q2MX";
 
@@ -13,6 +13,8 @@ export const counterPolicy: ResendPolicy = {
   isAnswer: (text) => { const t = parseObject(text)?.type; return t === "state" || t === "error"; },
   tracks: (context, text) => parseObject(context)?.turn === parseObject(text)?.n,
   stillOwed: (context, pending) => context !== null && parseObject(context)?.turn === parseObject(pending.context)?.turn,
+  // a move is identified by the turn it plays
+  idOf: (text) => { const m = parseObject(text); return m?.type === "move" ? `move:${String(m.n)}` : null; },
 };
 
 export class CounterTable {

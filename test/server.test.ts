@@ -1,8 +1,9 @@
 // The host boundary: what a joiner may send, how fast, and for how long it
 // may stay silent or unadmitted.
 import { describe, expect, it } from "vitest";
-import { DEFAULT_LIMITS, KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText } from "../src/index";
-import { CODE, CounterTable, isOpen } from "./harness";
+import { DEFAULT_LIMITS, KEEPALIVE_TEXT, NearbyServer, PING_TEXT, PONG_TEXT, helloText, type NearbyTransport } from "../src/index.js";
+import { VirtualClock } from "../src/testing.js";
+import { CODE, CounterTable, isOpen } from "./harness.js";
 
 async function rawPeer(t: CounterTable): Promise<{ peer: string; got: string[]; closed: () => boolean }> {
   const got: string[] = [];
@@ -145,5 +146,62 @@ describe("hellos before admission", () => {
     await t.settle(() => frames.length >= 2);
     expect(hellos).toEqual([true, undefined]);
     expect(frames.map((f) => JSON.parse(f).type)).toEqual(["welcome", "state"]);
+  });
+});
+
+describe("the host's own lifecycle", () => {
+  it("a link that comes up before the transport's host() resolves is still served", async () => {
+    const sent: string[][] = [];
+    const closed: string[] = [];
+    const transport: NearbyTransport = {
+      async host(_code, h) {
+        // the native side reports a peer before the page sees host() settle
+        h.peer("early", true, "d1");
+        return { send: (peer, text) => sent.push([peer, text]), close: (peer) => closed.push(peer), stop: () => {} };
+      },
+      join: () => Promise.reject(new Error("not here")),
+    };
+    const clock = new VirtualClock();
+    const server = new NearbyServer({
+      link: (peer) => { server.send(peer, "first frame"); },
+      hello: () => {},
+      message: () => {},
+    }, { clock, limits: { helloSeconds: 1 } });
+    await server.start(transport, CODE);
+    expect(server.peerIds()).toEqual(["early"]);
+    expect(sent).toEqual([["early", "first frame"]]);
+    await clock.advance(1.5);
+    expect(closed).toEqual(["early"]);
+    server.stop();
+  });
+
+  it("end() closes the native link even when the app's gone handler throws, and throws nothing", async () => {
+    const t = new CounterTable();
+    t.server["handlers"].gone = () => { throw new Error("bug"); };
+    await t.open();
+    const j = await rawPeer(t);
+    expect(() => t.server.end(j.peer)).not.toThrow();
+    await t.clock.advance(0.2);
+    expect(j.closed()).toBe(true);
+  });
+
+  it("a burst that queued while the host page was paused is not a flood", async () => {
+    const t = new CounterTable();
+    await t.open();
+    const j = await rawPeer(t);
+    t.fake.inject(CODE, j.peer, helloText(1, {}));
+    await t.clock.advance(0.5);
+    // the host page froze 4 s while the joiner kept sending 10 messages a
+    // second; they all arrive the moment it wakes
+    t.clock.freeze(4);
+    for (let i = 0; i < 40; i++) t.fake.inject(CODE, j.peer, JSON.stringify({ type: "noise", i }));
+    await t.clock.advance(0.2);
+    expect(j.closed()).toBe(false);
+    expect(t.server.refusedCounts.rate).toBeUndefined();
+    // and a burst with no pause behind it still is
+    await t.clock.advance(2);
+    for (let i = 0; i <= DEFAULT_LIMITS.perSecond; i++) t.fake.inject(CODE, j.peer, JSON.stringify({ type: "noise", i }));
+    await t.clock.advance(0.2);
+    expect(j.closed()).toBe(true);
   });
 });

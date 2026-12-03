@@ -21,6 +21,10 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - name: Load the ESM build in Node by the package's own entry points
+        run: npm run check:esm
+      - name: Load the ESM build directly
+        run: node -e 'import("./dist/esm/testing.js")' && node -e 'import("./dist/esm/index.js")'
 
   swift:
     runs-on: macos-15
@@ -34,3 +38,17 @@ jobs:
         run: swift test
       - name: Build the Capacitor plugin for the iOS simulator
         run: xcodebuild build -scheme CapacitorNearbyLink -destination 'generic/platform=iOS Simulator' -quiet
+
+  package:
+    # the npm archive as published: its Swift package resolves and builds,
+    # and its ESM build loads in Node
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Pack, unpack and check the archive
+        run: npm run check:pack

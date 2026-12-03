@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_CODE_FORMAT, DEFAULT_LIMITS, LINK_STATES } from "../src/index";
+import { DEFAULT_CODE_FORMAT, DEFAULT_LIMITS, LINK_STATES } from "../src/index.js";
 
 const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
 const config = read("../ios/Sources/NearbyLinkCore/Config.swift");

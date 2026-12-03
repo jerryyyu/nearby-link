@@ -2,9 +2,9 @@
 // clock, with a per-frame delay, an oversize refusal like the native one,
 // and switches for a dropped link, a vanished host, a lost or held
 // direction, a network outage and a denied permission.
-import type { Clock } from "./clock";
-import { DEFAULT_LIMITS, utf8Bytes } from "./protocol";
-import { NearbyError, type HostHandlers, type HostLink, type JoinHandlers, type JoinLink, type NearbyTransport } from "./transport";
+import type { Clock } from "./clock.js";
+import { DEFAULT_LIMITS, utf8Bytes } from "./protocol.js";
+import { NearbyError, type HostHandlers, type HostLink, type JoinHandlers, type JoinLink, type NearbyTransport } from "./transport.js";
 
 interface FakeHost {
   code: string;
@@ -102,7 +102,12 @@ export class FakeTransport implements NearbyTransport {
     }
     if (!this.up && this.downMode === "stall") {
       handlers.state("waiting");
-      return new Promise<JoinLink>(() => {});
+      // hangs until the session aborts the join
+      return new Promise<JoinLink>((_, no) => {
+        const signal = handlers.signal;
+        if (signal?.aborted) return no(new NearbyError("failed", "aborted"));
+        signal?.addEventListener("abort", () => no(new NearbyError("failed", "aborted")), { once: true });
+      });
     }
     if (!this.up) {
       handlers.state("wifiOff");

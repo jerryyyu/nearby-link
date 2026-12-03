@@ -1,9 +1,10 @@
-// A message sent on a link that is then rebuilt reaches the host exactly
+// A message sent on a link that is then rebuilt is retransmitted at most
 // once: sent again on the new link when the host's answer to the resume
-// shows it never arrived, and never when it did, or a third time.
+// shows it never arrived, and never when it did, or a third time. (Effects
+// are the app's: this counter applies a move only on its own turn.)
 import { describe, expect, it } from "vitest";
-import { newResendStore, parseObject } from "../src/index";
-import { CODE, CounterTable, isClosed, isOpen } from "./harness";
+import { newResendStore, parseObject } from "../src/index.js";
+import { CODE, CounterTable, counterPolicy, isClosed, isOpen } from "./harness.js";
 
 async function joinedOnce(t: CounterTable) {
   const store = newResendStore();
@@ -85,5 +86,64 @@ describe("resend after a resume", () => {
     // the counter is at 0: a move for turn 5 answers no decision it was shown
     first.c.send(JSON.stringify({ type: "move", n: 5 }));
     expect(store.size).toBe(0);
+  });
+});
+
+describe("resend dedup and the resume's answer", () => {
+  it("without a policy idOf, the app's identical new message after a resend is sent, not silently dropped", async () => {
+    const t = new CounterTable();
+    await t.open();
+    const policy = { ...counterPolicy, idOf: undefined };
+    const store = newResendStore();
+    const first = t.client({ store, resend: { policy, store } });
+    await t.settle(() => first.frames.length >= 2);
+    const token = parseObject(first.frames[0])!.token as string;
+    t.fake.lose(t.fake.peersOf(CODE)[0]);
+    const move = JSON.stringify({ type: "move", n: 0 });
+    first.c.send(move);
+    await t.settle(() => isClosed(first.c));
+    const again = t.client({ token, store, resend: { policy, store } });
+    again.c.onopen = () => again.c.send(move);
+    await t.settle(() => t.applied.length === 1);
+    await t.clock.advance(2);
+    // the original, its one resend, and the app's own new message
+    expect(t.fake.wire.filter((w) => w.text === move && w.from !== "host")).toHaveLength(3);
+  });
+
+  it("a resume's answer that is not context still resends against the context frame that came before it", async () => {
+    const t = new CounterTable();
+    // this host answers a resume with its state first, then a welcome
+    t.server["handlers"].hello = (peer, hello) => {
+      const token = typeof hello.token === "string" ? hello.token : `t${t.tokens.size + 1}`;
+      t.tokens.add(token);
+      t.server.admit(peer);
+      t.server.send(peer, t.state());
+      t.server.send(peer, JSON.stringify({ type: "welcome", token }));
+    };
+    await t.open();
+    const store = newResendStore();
+    const first = t.client({ store });
+    await t.settle(() => first.frames.length >= 2);
+    const token = parseObject(first.frames[1])!.token as string;
+    t.fake.lose(t.fake.peersOf(CODE)[0]);
+    first.c.send(JSON.stringify({ type: "move", n: 0 }));
+    await t.settle(() => isClosed(first.c));
+    expect(t.applied).toEqual([]);
+    const again = t.client({ token, store, isHelloAnswer: (text) => parseObject(text)?.type === "welcome" });
+    await t.settle(() => isOpen(again.c) && t.applied.length === 1);
+    await t.clock.advance(2);
+    expect(t.applied).toEqual([0]);
+  });
+
+  it("a host that floods frames before it answers the resume ends the attempt", async () => {
+    const t = new CounterTable();
+    t.server["handlers"].hello = (peer) => {
+      t.server.admit(peer);
+      for (let i = 0; i < 300; i++) t.server.send(peer, JSON.stringify({ type: "noise", i }));
+    };
+    await t.open();
+    const { c } = t.client({ token: "t1", isHelloAnswer: (text) => parseObject(text)?.type === "state" });
+    await t.clock.advance(1);
+    expect(isClosed(c)).toBe(true);
   });
 });

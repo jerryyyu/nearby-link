@@ -54,7 +54,6 @@ public final class NearbyLinkEngine {
     /// Once every host found has refused the code, a wrong code is reported
     /// after this pause unless another host appears.
     static let allFailedGrace: TimeInterval = 1
-    static let maxJoinTries = 8
     /// After a failed handshake, that address waits this long before its
     /// next one, so each address tests at most one guess at the code per
     /// second. Other addresses are not held up by it.
@@ -76,13 +75,18 @@ public final class NearbyLinkEngine {
     public let config: NearbyLinkConfig
     private let hooks: NearbyLinkHooks
     private let queue = DispatchQueue(label: "nearby-link.engine")
+    /// Key derivations run here, never on `queue`: each is deliberately slow
+    /// (tens to hundreds of milliseconds), and anyone on the network can
+    /// advertise hosts that make a joiner derive one.
+    private static let kdfQueue = DispatchQueue(label: "nearby-link.kdf", qos: .userInitiated, attributes: .concurrent)
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var links: [String: Link] = [:]
     private var session = 0
     private var hostCompletion: ((NearbyLinkError?) -> Void)?
-    /// When each remote address last failed a handshake (host side).
-    private var failedAt: [String: Date] = [:]
+    /// When each remote address last failed a handshake (host side), in
+    /// MonotonicClock time.
+    private var failedAt: [String: TimeInterval] = [:]
     /// An opaque id per remote address for this session, so the page can
     /// tell two links from one device apart from two devices.
     private var deviceIds: [String: String] = [:]
@@ -95,20 +99,25 @@ public final class NearbyLinkEngine {
     private var listenerReady = false
     private var listenerRetry = ListenerRetry()
     private var listenerRetryArmed = false
-    private var backgroundedAt: Date?
+    private var backgroundedAt: TimeInterval?
     // join side
     private var joinCode = ""
     private var candidates: [NWBrowser.Result] = []
     private var tried: Set<NWEndpoint> = []
     private var tries = 0
     private var attempts: [Link] = []
-    private var findDeadline = Date.distantFuture
+    /// Tries whose key is still being derived (they count against
+    /// `maxParallelTries` with `attempts`).
+    private var deriving = 0
+    /// Bumped by every new look, so a derivation for an earlier one is dropped.
+    private var look = 0
+    private var findDeadline = TimeInterval.infinity
     private var candidateArrivals = 0
     /// A host answered with another protocol version (and none with this one).
     private var sawOtherVersion = false
     // permission mapping
     private var appActive = true
-    private var lastBecameActive = Date.distantPast
+    private var lastBecameActive = -TimeInterval.infinity
     private var policyDenied = false
     /// Once a session reports "denied", it reports no "notFound".
     private var deniedReported = false
@@ -136,9 +145,12 @@ public final class NearbyLinkEngine {
     /// The Wi-Fi link to the host being made while the peer-to-peer one
     /// still carries (Handover).
     private var handoverTry: Link?
+    /// Bumped by every move started or cancelled, so a derivation for an
+    /// earlier one is dropped.
+    private var handoverSeq = 0
     /// That link, ready, waiting for the page's resume to take it. It
     /// outlives reset(): the page stops the old join before it resumes.
-    private var handover: (link: Link, at: Date, code: String, name: String?, salt: String)?
+    private var handover: (link: Link, at: TimeInterval, code: String, name: String?, salt: String)?
 
     private var lookP2P: Bool { LinkPath.includePeerToPeer(wifiUp: wifiUp, fellBack: fellBack) }
     private var lookTime: TimeInterval { JoinPlan.findTimeout(resuming: resuming) }
@@ -191,7 +203,7 @@ public final class NearbyLinkEngine {
     public func appDidBecomeActive() {
         queue.async {
             self.appActive = true
-            self.lastBecameActive = Date()
+            self.lastBecameActive = MonotonicClock.now()
             self.reportDenied()
             self.hostReturned()
             self.listenerCheck()
@@ -216,20 +228,28 @@ public final class NearbyLinkEngine {
         queue.async { [self] in
             self.reset()
             self.cancelHandover()
+            let session = self.session
             let salt = NearbyKey.randomBytes(NearbyKey.saltBytes)
-            guard let psk = NearbyKey.derive(code: code, salt: salt, iterations: self.config.kdfIterations) else {
-                return done(NearbyLinkError(.failed, "key derivation failed"))
-            }
-            self.hostSalt = salt
-            self.hostPsk = psk
+            // settled by the listener, a failure, or the next reset (a stop
+            // or another session while the key is still being derived)
             self.hostCompletion = done
             self.setLive(true)
-            do {
-                try self.startListener(psk: psk, salt: salt)
-            } catch {
-                self.hostCompletion = nil
-                self.reset()
-                done(NearbyLinkError(.failed, "\(error)"))
+            self.deriveKey(code: code, salt: salt) { psk in
+                guard self.session == session else { return }
+                guard let psk = psk else {
+                    self.hostCompletion = nil
+                    self.reset()
+                    return done(NearbyLinkError(.failed, "key derivation failed"))
+                }
+                self.hostSalt = salt
+                self.hostPsk = psk
+                do {
+                    try self.startListener(psk: psk, salt: salt)
+                } catch {
+                    self.hostCompletion = nil
+                    self.reset()
+                    done(NearbyLinkError(.failed, self.detail(error)))
+                }
             }
         }
     }
@@ -272,7 +292,7 @@ public final class NearbyLinkEngine {
                     let ms = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
                     self.debug("send \(peer) \(data.count) B \(error.map { "error \($0)" } ?? "ok") \(String(format: "%.0f", ms)) ms")
                 }
-                done(error.map { NearbyLinkError(.failed, "\($0)") })
+                done(error.map { NearbyLinkError(.failed, self.detail($0)) })
             })
         }
     }
@@ -320,7 +340,7 @@ public final class NearbyLinkEngine {
             guard self.migration.shouldMove(peerToPeer: self.hostOverP2P, wifiUp: self.wifiUp, hostSeenOverWifi: found != nil),
                   let result = found else { return }
             self.stopWifiBrowse()
-            self.startHandover(result)
+            self.startHandover(to: result.endpoint, salt: Self.salt(result), name: Self.serviceName(result.endpoint))
         }
         wifiBrowser = browser
         browser.start(queue: queue)
@@ -337,24 +357,39 @@ public final class NearbyLinkEngine {
     }
 
     /// Make the host's Wi-Fi link while the peer-to-peer one still carries;
-    /// once it is ready, drop the old link, and the page's resume takes the
-    /// new one (join). If it cannot be made, the old link is dropped anyway
-    /// and the resume looks from scratch.
-    private func startHandover(_ result: NWBrowser.Result) {
-        guard let saltText = Self.salt(result), let saltData = Data(base64Encoded: saltText),
-              saltData.count == NearbyKey.saltBytes,
-              let psk = NearbyKey.derive(code: joinCode, salt: saltData, iterations: config.kdfIterations) else {
-            debug("moving the host link off peer-to-peer (no key for the Wi-Fi link)")
-            return drop("host")
+    /// only once its handshake has finished (so the far end holds the code)
+    /// is the old link dropped, and the page's resume takes the new one
+    /// (join). If it cannot be made, the working peer-to-peer link stays:
+    /// anyone on the Wi-Fi network can advertise the host's public salt, and
+    /// a sighting that does not authenticate must not end a link that does.
+    private func startHandover(to endpoint: NWEndpoint, salt: String?, name: String?) {
+        guard let hostLink = links["host"] else { return }
+        guard let saltText = salt, let saltData = Data(base64Encoded: saltText),
+              saltData.count == NearbyKey.saltBytes else {
+            debug("Wi-Fi link to the host not made (no usable salt): staying peer-to-peer")
+            return
         }
+        handoverSeq += 1
+        let seq = handoverSeq, session = self.session, code = joinCode
+        if let old = handoverTry {
+            old.connection.stateUpdateHandler = nil
+            old.connection.cancel()
+            handoverTry = nil
+        }
+        deriveKey(code: code, salt: saltData) { [weak self] psk in
+            guard let self = self, self.session == session, self.handoverSeq == seq, self.links["host"] === hostLink else { return }
+            guard let psk = psk else {
+                return self.debug("Wi-Fi link to the host not made (no key): staying peer-to-peer")
+            }
+            self.connectHandover(to: endpoint, psk: psk, hostLink: hostLink, code: code, name: name, salt: saltText)
+        }
+    }
+
+    private func connectHandover(to endpoint: NWEndpoint, psk: Data, hostLink: Link, code: String, name: String?, salt saltText: String) {
         let params = parameters(psk: psk)
         params.includePeerToPeer = false
-        let connection = NWConnection(to: result.endpoint, using: params)
+        let connection = NWConnection(to: endpoint, using: params)
         let link = Link(peer: "host", connection: connection)
-        let hostLink = links["host"]
-        let code = joinCode
-        let name = Self.serviceName(result.endpoint)
-        handoverTry?.connection.cancel()
         handoverTry = link
         debug("moving the host link off peer-to-peer: making the Wi-Fi link first")
         connection.stateUpdateHandler = { [weak self, weak link] state in
@@ -366,7 +401,7 @@ public final class NearbyLinkEngine {
                 }
                 self.handoverTry = nil
                 link.ready = true
-                self.handover = (link, Date(), code, name, saltText)
+                self.handover = (link, MonotonicClock.now(), code, name, saltText)
                 self.debug("Wi-Fi link to the host ready: dropping the peer-to-peer one")
                 self.drop("host")
                 self.queue.asyncAfter(deadline: .now() + Handover.keepSeconds) { [weak self, weak link] in
@@ -379,10 +414,7 @@ public final class NearbyLinkEngine {
             case .failed, .cancelled:
                 if self.handoverTry === link {
                     self.handoverTry = nil
-                    if self.links["host"] === hostLink, hostLink != nil {
-                        self.debug("Wi-Fi link to the host not made: moving off peer-to-peer from scratch")
-                        self.drop("host")
-                    }
+                    self.debug("Wi-Fi link to the host not made: staying peer-to-peer")
                 } else if self.handover?.link === link {
                     self.handover = nil
                 } else if self.links["host"] === link {
@@ -399,7 +431,7 @@ public final class NearbyLinkEngine {
     /// the host link now, reported as a link that has come up.
     private func adoptHandover(code: String) -> Bool {
         guard let h = handover,
-              Handover.adoptable(age: Date().timeIntervalSince(h.at), code: h.code, joinCode: code) else {
+              Handover.adoptable(age: MonotonicClock.now() - h.at, code: h.code, joinCode: code) else {
             cancelHandover()
             return false
         }
@@ -419,6 +451,7 @@ public final class NearbyLinkEngine {
     }
 
     private func cancelHandover() {
+        handoverSeq += 1
         for link in [handoverTry, handover?.link].compactMap({ $0 }) {
             link.connection.stateUpdateHandler = nil
             link.connection.cancel()
@@ -440,7 +473,7 @@ public final class NearbyLinkEngine {
         let session = self.session
         queue.asyncAfter(deadline: .now() + LinkPath.wifiFirstSeconds) { [weak self] in
             guard let self = self, self.session == session, !self.fellBack, self.links["host"] == nil,
-                  self.attempts.isEmpty, !self.joinCode.isEmpty else { return }
+                  self.attempts.isEmpty, self.deriving == 0, !self.joinCode.isEmpty else { return }
             self.debug("no host over Wi-Fi in \(LinkPath.wifiFirstSeconds) s: allowing peer-to-peer")
             self.fellBack = true
             self.fellBackUnseen = self.candidateArrivals == 0
@@ -459,6 +492,7 @@ public final class NearbyLinkEngine {
             link.connection.cancel()
         }
         attempts = []
+        deriving = 0
         browser?.stateUpdateHandler = nil
         browser?.browseResultsChangedHandler = nil
         browser?.cancel()
@@ -475,7 +509,8 @@ public final class NearbyLinkEngine {
 
     /// A new browser for the current look, with the look's time from now.
     private func startBrowse() {
-        findDeadline = Date().addingTimeInterval(lookTime)
+        look += 1
+        findDeadline = MonotonicClock.now() + lookTime
         let params = NWParameters.tcp
         params.includePeerToPeer = lookP2P
         debug("browse: peer-to-peer \(lookP2P ? "allowed" : "off (Wi-Fi up)")")
@@ -521,14 +556,20 @@ public final class NearbyLinkEngine {
         return nil
     }
 
-    /// Tries advertised hosts newest first, up to `maxParallelTries` at
-    /// once, each for `joinHandshakeTimeout`; only the one whose key matches
-    /// the code completes the handshake, and the rest are then cancelled. A
-    /// host that stalls its handshake holds up only its own try.
+    /// Tries advertised hosts (JoinPlan: the last host first, the rest in
+    /// random order) up to `maxParallelTries` at once, each for
+    /// `joinHandshakeTimeout` once its key is derived; only the one whose key
+    /// matches the code completes the handshake, and the rest are then
+    /// cancelled. A host that stalls its handshake holds up only its own try,
+    /// and tries start until the look's deadline, so hosts that fail fast
+    /// cannot use the look up while the real one waits its turn.
     private func tryNext() {
         guard links["host"] == nil else { return }
-        candidates = JoinPlan.ordered(candidates, name: { Self.serviceName($0.endpoint) }, prefer: lastHostName)
-        while attempts.count < Self.maxParallelTries, tries < Self.maxJoinTries, let result = candidates.popLast() {
+        candidates = JoinPlan.ordered(candidates, name: { Self.serviceName($0.endpoint) }, salt: { Self.salt($0) },
+                                      preferName: lastHostName, preferSalt: lastHostSalt)
+        while JoinPlan.mayStartTry(now: MonotonicClock.now(), deadline: findDeadline,
+                                   inFlight: attempts.count + deriving, maxInFlight: Self.maxParallelTries),
+              let result = candidates.popLast() {
             tried.insert(result.endpoint)
             guard case .bonjour(let txt) = result.metadata else { continue }
             guard txt["v"] == "\(config.protocolVersion)" else {
@@ -536,12 +577,28 @@ public final class NearbyLinkEngine {
                 continue
             }
             guard let saltText = txt["salt"], let salt = Data(base64Encoded: saltText),
-                  salt.count == NearbyKey.saltBytes,
-                  let psk = NearbyKey.derive(code: joinCode, salt: salt, iterations: config.kdfIterations) else { continue }
+                  salt.count == NearbyKey.saltBytes else { continue }
             tries += 1
-            tryHost(result.endpoint, psk: psk, salt: saltText)
+            deriving += 1
+            let session = self.session, look = self.look, endpoint = result.endpoint
+            deriveKey(code: joinCode, salt: salt) { [weak self] psk in
+                guard let self = self, self.session == session, self.look == look else { return }
+                self.deriving -= 1
+                guard self.links["host"] == nil, let psk = psk else { return self.tryNext() }
+                self.tryHost(endpoint, psk: psk, salt: saltText)
+            }
         }
-        if attempts.isEmpty { checkNotFound() }
+        if attempts.isEmpty && deriving == 0 { checkNotFound() }
+    }
+
+    /// The key for `code` and `salt`, derived on `kdfQueue`; `then` runs on
+    /// `queue`, where the caller re-checks that its session still stands.
+    private func deriveKey(code: String, salt: Data, then: @escaping (Data?) -> Void) {
+        let iterations = config.kdfIterations
+        Self.kdfQueue.async { [weak self] in
+            let psk = NearbyKey.derive(code: code, salt: salt, iterations: iterations)
+            self?.queue.async { then(psk) }
+        }
     }
 
     private func tryHost(_ endpoint: NWEndpoint, psk: Data, salt: String) {
@@ -611,7 +668,7 @@ public final class NearbyLinkEngine {
     /// answer to the prompt never reads as no host nearby.
     private func joinResumed() {
         guard joining else { return }
-        findDeadline = Date().addingTimeInterval(lookTime)
+        findDeadline = MonotonicClock.now() + lookTime
         emitState("waiting", detail: "active")
         let session = self.session
         queue.asyncAfter(deadline: .now() + lookTime) { [weak self] in
@@ -624,11 +681,11 @@ public final class NearbyLinkEngine {
     private var joining: Bool { !joinCode.isEmpty && browser != nil && links["host"] == nil }
 
     private func checkNotFound() {
-        guard !deniedReported, links["host"] == nil, attempts.isEmpty, browser != nil else { return }
+        guard !deniedReported, links["host"] == nil, attempts.isEmpty, deriving == 0, browser != nil else { return }
         // while the prompt is up, or a denial is still settling, nothing is
         // reported; joinResumed starts the look's time over
         guard appActive, !policyDenied else { return }
-        if tries >= Self.maxJoinTries || (Date() >= findDeadline && candidates.isEmpty) {
+        if MonotonicClock.now() >= findDeadline {
             return emitNotFound()
         }
         if allTriedFailed {
@@ -644,7 +701,7 @@ public final class NearbyLinkEngine {
     }
 
     private var allTriedFailed: Bool {
-        (tries > 0 || sawOtherVersion) && candidates.isEmpty && attempts.isEmpty && links["host"] == nil && browser != nil
+        (tries > 0 || sawOtherVersion) && candidates.isEmpty && attempts.isEmpty && deriving == 0 && links["host"] == nil && browser != nil
     }
 
     /// Not found; or, when the only hosts found run another protocol
@@ -779,7 +836,7 @@ public final class NearbyLinkEngine {
     /// allows, under a background task.
     private func hostLeft() {
         guard hosting else { return }
-        backgroundedAt = Date()
+        backgroundedAt = MonotonicClock.now()
         hooks.beginBackgroundTask()
     }
 
@@ -791,7 +848,7 @@ public final class NearbyLinkEngine {
         guard hosting else { return }
         let awayAt = backgroundedAt
         backgroundedAt = nil
-        if let awayAt = awayAt, Date().timeIntervalSince(awayAt) > config.hostWindowSeconds {
+        if let awayAt = awayAt, MonotonicClock.now() - awayAt > config.hostWindowSeconds {
             reset()
             return emitState("ended")
         }
@@ -805,7 +862,7 @@ public final class NearbyLinkEngine {
             try startListener(psk: psk, salt: salt)
         } catch {
             needsReadvertise = true
-            emitState("failed", detail: "\(error)")
+            emitState("failed", detail: detail(error))
         }
     }
 
@@ -824,8 +881,8 @@ public final class NearbyLinkEngine {
         let remote = Self.remoteAddress(connection.endpoint)
         let pending = links.values.filter { !$0.ready }
         let connected = links.count - pending.count
-        let now = Date()
-        failedAt = failedAt.filter { now.timeIntervalSince($0.value) < Self.failedHandshakeSpacing }
+        let now = MonotonicClock.now()
+        failedAt = failedAt.filter { now - $0.value < Self.failedHandshakeSpacing }
         let refusal = InboundGate.refusal(
             pending: pending.count, connected: connected,
             pendingFromAddress: pending.filter({ $0.remote == remote }).count,
@@ -853,7 +910,7 @@ public final class NearbyLinkEngine {
                 self.emitPeer(link.peer, "connected", device: self.deviceId(link.remote))
                 self.receive(link)
             case .failed, .cancelled:
-                if !link.ready { self.failedAt[link.remote] = Date() }
+                if !link.ready { self.failedAt[link.remote] = MonotonicClock.now() }
                 self.drop(link.peer)
             default:
                 break
@@ -881,7 +938,7 @@ public final class NearbyLinkEngine {
     }
 
     private func receive(_ link: Link) {
-        link.connection.receiveMessage { [weak self, weak link] content, context, _, error in
+        link.connection.receiveMessage { [weak self, weak link] content, context, isComplete, error in
             guard let self = self, let link = link, self.links[link.peer] === link else { return }
             if let error = error {
                 self.debug("recv \(link.peer) error \(error)")
@@ -890,7 +947,9 @@ public final class NearbyLinkEngine {
             let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
             switch meta?.opcode {
             case .text?:
-                guard let content = content, let text = String(data: content, encoding: .utf8) else {
+                // a whole message within the limit, or the link ends
+                guard isComplete, let content = content, content.count <= self.config.maxMessageBytes,
+                      let text = String(data: content, encoding: .utf8) else {
                     return self.drop(link.peer)
                 }
                 if content.count > Self.quietFrameBytes { self.debug("recv \(link.peer) \(content.count) B") }
@@ -916,8 +975,13 @@ public final class NearbyLinkEngine {
     /// Ends every session; callbacks from an earlier session are ignored.
     private func reset() {
         session += 1
+        look += 1
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel()
         listener = nil
+        browser?.stateUpdateHandler = nil
+        browser?.browseResultsChangedHandler = nil
         browser?.cancel()
         browser = nil
         for link in attempts {
@@ -925,6 +989,7 @@ public final class NearbyLinkEngine {
             link.connection.cancel()
         }
         attempts = []
+        deriving = 0
         for link in links.values {
             link.connection.stateUpdateHandler = nil
             link.connection.cancel()
@@ -949,7 +1014,7 @@ public final class NearbyLinkEngine {
         handoverTry?.connection.stateUpdateHandler = nil
         handoverTry?.connection.cancel()
         handoverTry = nil
-        findDeadline = .distantFuture
+        findDeadline = .infinity
         candidateArrivals = 0
         policyDenied = false
         deniedReported = false
@@ -1015,7 +1080,21 @@ public final class NearbyLinkEngine {
             return reportDenied()
         }
         if Self.wifiOff(error) { return emitState("wifiOff") }
-        if failed { emitState("failed", detail: error.debugDescription) } else { emitState("waiting") }
+        if failed { emitState("failed", detail: detail(error)) } else { emitState("waiting") }
+    }
+
+    /// An error as the page sees it: a coarse kind and code (the system's
+    /// own description, which may name interfaces or addresses, only with
+    /// `debugLog` on).
+    private func detail(_ error: Error) -> String {
+        if config.debugLog { return "\(error)" }
+        guard let error = error as? NWError else { return "error" }
+        switch error {
+        case .posix(let code): return "posix \(code.rawValue)"
+        case .dns(let code): return "dns \(code)"
+        case .tls(let code): return "tls \(code)"
+        default: return "network"
+        }
     }
 
     /// The system's Local Network alert makes the app resign active and the
@@ -1024,7 +1103,7 @@ public final class NearbyLinkEngine {
     /// active.
     private func reportDenied() {
         guard policyDenied, appActive else { return }
-        let settle = lastBecameActive.addingTimeInterval(1).timeIntervalSinceNow
+        let settle = lastBecameActive + 1 - MonotonicClock.now()
         if settle > 0 {
             let session = self.session
             queue.asyncAfter(deadline: .now() + settle) { [weak self] in
@@ -1075,3 +1154,26 @@ public enum InboundGate {
         return nil
     }
 }
+
+#if DEBUG
+/// Test seams: a join's state without a radio. Internal, for @testable
+/// tests only, and absent from release builds.
+extension NearbyLinkEngine {
+    /// A ready host link on `connection`, as a join leaves one, for `code`.
+    func testHostLink(code: String, connection: NWConnection) {
+        queue.sync {
+            joinCode = code
+            let link = Link(peer: "host", connection: connection)
+            link.ready = true
+            links["host"] = link
+        }
+    }
+
+    /// A move of the host link to `endpoint`, as a Wi-Fi sighting starts one.
+    func testHandover(to endpoint: NWEndpoint, salt: String?) {
+        queue.async { self.startHandover(to: endpoint, salt: salt, name: nil) }
+    }
+
+    var testHasHostLink: Bool { queue.sync { links["host"] != nil } }
+}
+#endif
