@@ -48,7 +48,10 @@ protects, how, and where it stops. **It has not been independently audited.**
   a new link there first. The salt that identifies the host is public, so
   anyone on that network can advertise it; the old link is dropped only
   after the new link's handshake has authenticated, and a move that fails
-  leaves the working link alone.
+  leaves the working link alone. Failed Wi-Fi endpoints are skipped, and at
+  most 4 distinct endpoints are tried per peer-to-peer link so a single
+  spoofed advertisement cannot pin the link off Wi-Fi while a flood cannot
+  drive a handshake loop.
 - **The page.** On iOS the page (which may be remote web content) can pass
   only a code and text. The service type, protocol version, PSK identity and
   code format come from the native app's Capacitor config. Events carry

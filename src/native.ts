@@ -50,7 +50,8 @@ export interface NativeTransportOptions {
   /** Defaults to the registered `NearbyLink` plugin. */
   plugin?: NearbyLinkPlugin;
   /** Receives the session lines, and the native lines when the native
-   *  config turns `debugLog` on. */
+   *  config turns `debugLog` on. Retained per plugin, so pass a stable
+   *  function rather than a fresh closure per call. */
   log?: Logger;
 }
 
@@ -70,7 +71,17 @@ export function nativeTransport(opts: NativeTransportOptions = {}): NearbyTransp
     if (!loggers) {
       const set = (loggers = new Set());
       debugLoggers.set(p, set);
-      void Promise.resolve(p.addListener("debugLog", (ev) => { for (const l of set) l("native", ev.text); })).catch(() => {});
+      void Promise.resolve(p.addListener("debugLog", (ev) => {
+        for (const l of set) {
+          try {
+            l("native", ev.text);
+          } catch {
+            // a throwing logger must not silence the others
+          }
+        }
+      })).catch(() => {
+        if (debugLoggers.get(p) === set) debugLoggers.delete(p);
+      });
     }
     loggers.add(opts.log);
   }

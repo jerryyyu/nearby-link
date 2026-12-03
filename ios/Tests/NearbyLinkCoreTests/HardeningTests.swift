@@ -103,3 +103,25 @@ final class MonotonicTests: XCTestCase {
         XCTAssertGreaterThan(MonotonicClock.now() - a, 0.015)
     }
 }
+
+final class MigrationRetryTests: XCTestCase {
+    func testFailedHandoversRetryUpToTheCapAndThenStop() {
+        var m = Migration()
+        m.linkUp(peerToPeer: true, hostOffWifi: true)
+        for attempt in 1..<Migration.maxFailedEndpoints {
+            XCTAssertTrue(m.shouldMove(peerToPeer: true, wifiUp: true, hostSeenOverWifi: true), "attempt \(attempt)")
+            XCTAssertTrue(m.done)
+            XCTAssertTrue(m.attemptFailed(), "should re-arm after failure \(attempt)")
+            XCTAssertFalse(m.done)
+        }
+        XCTAssertTrue(m.shouldMove(peerToPeer: true, wifiUp: true, hostSeenOverWifi: true))
+        XCTAssertFalse(m.attemptFailed(), "must stop once maxFailedEndpoints is reached")
+        XCTAssertTrue(m.done)
+        XCTAssertFalse(m.shouldMove(peerToPeer: true, wifiUp: true, hostSeenOverWifi: true))
+
+        // a fresh Wi-Fi link resets the budget
+        m.linkUp(peerToPeer: false)
+        XCTAssertEqual(m.failedEndpoints, 0)
+        XCTAssertFalse(m.done)
+    }
+}
