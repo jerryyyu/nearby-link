@@ -50,3 +50,6 @@ format (see README, "Wire protocol") is a major version.
   the page unless `debugLog` is on, and clears listener and browser handlers
   before cancelling them. Code formats are checked the same way on both sides
   (printable ASCII, distinct symbols; codes trimmed before matching).
+
+## 0.1.0
+- iOS privacy manifest (`PrivacyInfo.xcprivacy`): no tracking, no collected data; declares the system-boot-time API (reason 35F9.1) used for monotonic link timers. Shipped through SwiftPM resources and a CocoaPods resource bundle.

@@ -16,7 +16,8 @@ let package = Package(
         // no UIKit or Capacitor, so it builds and is tested on macOS too.
         .target(
             name: "NearbyLinkCore",
-            path: "ios/Sources/NearbyLinkCore"),
+            path: "ios/Sources/NearbyLinkCore",
+            resources: [.copy("PrivacyInfo.xcprivacy")]),
         // The Capacitor plugin (iOS only; empty elsewhere).
         .target(
             name: "NearbyLinkPlugin",

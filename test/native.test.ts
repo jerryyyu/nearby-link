@@ -420,3 +420,16 @@ describe("a replaced client's onclose", () => {
     expect(unhandled).toEqual([]);
   });
 });
+
+it("a join aborted by the app's logger at the join attempt never starts the native join", async () => {
+  const p = standIn();
+  let joins = 0;
+  p.join = async () => { joins += 1; };
+  const ac = new AbortController();
+  const logger = (_tag: string, text: string) => { if (text.startsWith("join attempt")) ac.abort(); };
+  const t = pluginTransport(p as unknown as NearbyLinkPlugin, { owner: 0 }, logger as never);
+  const err = await t.join("OLD111", { message() {}, closed() {}, state() {}, signal: ac.signal } as never).catch((e) => e);
+  await tick(); await tick();
+  expect(err).toBeInstanceOf(NearbyError);
+  expect(joins).toBe(0);
+});

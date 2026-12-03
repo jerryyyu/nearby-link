@@ -284,8 +284,13 @@ export function pluginTransport(p: NearbyLinkPlugin, session: PluginSession, log
       // replaced or aborted while its listeners were being added: it has
       // already rejected, and the newer operation owns the plugin
       if (done) await linked;
-      log("native", `join attempt (${handlers.resume ? "resume" : "first look"})`);
-      await p.join({ code, resume: handlers.resume === true }).catch(fail);
+      const resume = handlers.resume === true;
+      log("native", `join attempt (${resume ? "resume" : "first look"})`);
+      // checked after the app's logger runs, immediately before the plugin
+      // call: a replacement or an abort in either place must not start it
+      if (done) await linked;
+      if (!live()) fail(new NearbyError("failed", "replaced"));
+      await p.join({ code, resume }).catch(fail);
       await linked;
       return {
         peerToPeer,
