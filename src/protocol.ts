@@ -72,7 +72,7 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
 });
 
 export function limitsWith(over: Partial<Limits> | undefined): Limits {
-  return { ...DEFAULT_LIMITS, ...(over ?? {}) };
+  return { ...DEFAULT_LIMITS, ...over };
 }
 
 export type Json = Record<string, unknown>;
