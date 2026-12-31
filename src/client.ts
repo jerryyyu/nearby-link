@@ -6,9 +6,10 @@
 // client, a resume), keeps a peer-to-peer radio awake while the app marks
 // the session active, and on a resume can send once more the message the
 // last link may have lost (ResendPolicy).
-import { type Clock, type PauseWatch, pauseWatch, realClock } from "./clock.js";
+import { type Clock, type PauseWatch, onPauses, pauseWatch, realClock } from "./clock.js";
 import { frameType, silentLogger, spread, type Logger } from "./log.js";
-import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, limitsWith, utf8Bytes, type Json, type Limits } from "./protocol.js";
+import { KEEPALIVE_TEXT, PING_TEXT, PONG_TEXT, helloText, isUpkeep, limitsWith, utf8Bytes, type Json, type Limits } from "./protocol.js";
+import { Resender, type ResendPolicy, type ResendStore } from "./resend.js";
 import type { JoinLink, LinkState, NearbyTransport } from "./transport.js";
 
 type Handler<E> = ((ev: E) => void) | null;
@@ -19,69 +20,6 @@ const lastStuck = new WeakMap<Clock, number>();
 
 /** The state detail when the host refused a resume (isResumeRefusal). */
 export const RESUME_REFUSED = "resume_refused";
-
-/** A message the host has not answered. */
-export interface PendingMessage {
-  text: string;
-  /** The policy's kind: one pending message per kind. */
-  kind: string;
-  /** The context frame the app had when it sent the message: the decision
-   *  it answers. */
-  context: string;
-  /** Already sent again on a later link: never a third time. */
-  resent: boolean;
-}
-
-/** Pending messages by kind, in the order sent. Keep one store per logical
- *  session (for instance per resume token) and hand the same store to every
- *  client that resumes it. */
-export type ResendStore = Map<string, PendingMessage>;
-
-export function newResendStore(): ResendStore {
-  return new Map();
-}
-
-/**
- * Which messages may be sent again after a link is rebuilt, and when.
- *
- * The guarantee is at-most-once retransmission, not exactly-once effects:
- * the client sends a tracked message again at most once, and only when the
- * host's answer to the resume (its latest context frame) says the message
- * is still owed. Whether that is true is the policy's judgment of a
- * snapshot; a host that applies messages asynchronously, or answers before
- * it has applied what it received, can show a message as owed that it is
- * about to apply. For any action that must not apply twice, give each
- * message an application request id and have the host drop ids it has
- * already applied; for an idempotent one (a move for a numbered turn, say)
- * the snapshot is enough.
- *
- * - `kindOf` names a tracked message's kind (or null: never resent); one
- *   message per kind is pending at a time, the latest;
- * - `isContext` picks the host frames that show what the app is being asked
- *   (a state snapshot, say): the latest one is what an outgoing message
- *   answers;
- * - `tracks` says whether a context frame names the decision a message
- *   answers (default: always);
- * - `stillOwed` says whether a context frame still asks for the pending
- *   message, so sending it again applies it once. It gets the latest
- *   context frame that came with the host's answer to the resume, or null
- *   when there was none (the host answered with an error, say);
- * - `isAnswer` picks the host frames that settle pending messages (default:
- *   isContext);
- * - `idOf` names a message's identity (its request id). When given, a
- *   message the app sends with the id of one the client has just sent again
- *   (the app's own retry) is not sent a second time, until the host's
- *   answer settles it. Without it nothing the app sends is dropped, so two
- *   identical texts are two messages.
- */
-export interface ResendPolicy {
-  kindOf(text: string): string | null;
-  isContext(text: string): boolean;
-  tracks?(context: string, text: string, kind: string): boolean;
-  stillOwed(context: string | null, pending: PendingMessage): boolean;
-  isAnswer?(text: string): boolean;
-  idOf?(text: string): string | null;
-}
 
 /** Host frames a resume holds while it waits for the host's answer; past
  *  this the attempt ends, for a fresh one. */
@@ -134,21 +72,22 @@ export class NearbyClient {
   onclose: Handler<CloseEvent> = null;
   onerror: Handler<Event> = null;
 
+  /** Set once, when the transport's join resolves; null again when closed. */
   private link: JoinLink | null = null;
   private readonly opts: NearbyClientOptions;
   private readonly limits: Limits;
   private readonly clock: Clock;
   private readonly log: Logger;
+  private readonly resend: Resender;
   /** Clock time of the host's latest frame, for the liveness check. */
   private heard = 0;
   /** Clock time of the ping still waiting for its pong, or null. */
   private pingSent: number | null = null;
   /** Clock time of the latest message sent, until the host's next frame. */
   private sentAt: number | null = null;
-  /** The hello is out and the client opens once the host answers it. */
-  private awaiting = false;
-  /** The host's frames that came while awaiting, handed on after the open. */
-  private early: string[] = [];
+  /** While the hello waits for the host's answer: the frames that came
+   *  meanwhile, handed on after the open. Null at any other time. */
+  private early: string[] | null = null;
   private rtts: number[] = [];
   private answers: number[] = [];
   /** The app marked the session active (setActive). */
@@ -157,13 +96,8 @@ export class NearbyClient {
   private keepaliveOn: boolean;
   /** This page's own pauses (a JS freeze, the background): the host's
    *  silence and a pong's wait leave them out. */
-  private pauses: PauseWatch;
-  private offPauses: () => void = () => {};
-  /** The ids (ResendPolicy.idOf) of the messages this link sent again after
-   *  its resume: the app's own retry of one is not sent a second time. */
-  private resentIds = new Set<string>();
-  /** The latest context frame handed to the app. */
-  private seen: string | null = null;
+  private readonly pauses: PauseWatch;
+  private readonly offPauses: () => void;
   /** Ends the transport's join when the client closes before (or after)
    *  its link is up. */
   private readonly abort = new AbortController();
@@ -173,14 +107,10 @@ export class NearbyClient {
     this.limits = limitsWith(opts.limits);
     this.clock = opts.clock ?? realClock;
     this.log = opts.log ?? silentLogger;
+    this.resend = new Resender(opts.resend);
     this.keepaliveOn = opts.keepalive !== false;
     this.pauses = pauseWatch(this.clock);
-    const release = this.pauses.hold();
-    const off = this.pauses.on((from, to) => this.paused(from, to));
-    this.offPauses = () => {
-      release();
-      off();
-    };
+    this.offPauses = onPauses(this.pauses, (from, to) => this.paused(from, to));
     const started = this.clock.now();
     const resume = opts.resume === true;
     if (resume) {
@@ -189,8 +119,7 @@ export class NearbyClient {
       // makes a fresh one
       this.pauses.after(() => {
         if (this.readyState === NearbyClient.CONNECTING && this.link === null) {
-          this.say(`resume: no link after ${this.limits.linkSeconds} s; a fresh attempt`);
-          this.finish();
+          this.giveUp(`resume: no link after ${this.limits.linkSeconds} s; a fresh attempt`);
         }
       }, this.limits.linkSeconds);
     }
@@ -213,12 +142,39 @@ export class NearbyClient {
     return this.link?.peerToPeer === true;
   }
 
+  private get isOpen(): boolean {
+    return this.readyState === NearbyClient.OPEN;
+  }
+
   private say(text: string): void {
     this.log("client", text);
   }
 
+  private giveUp(why: string): void {
+    this.say(why);
+    this.close();
+  }
+
+  /** Sends one frame; a link that cannot take it is closed, and false. */
+  private transmit(text: string): boolean {
+    try {
+      this.link?.send(text);
+      return true;
+    } catch {
+      this.close();
+      return false;
+    }
+  }
+
+  /** Pings the host; the ping's clock time, or null when the link is gone. */
+  private sendPing(): number | null {
+    if (!this.transmit(PING_TEXT)) return null;
+    this.pingSent = this.clock.now();
+    return this.pingSent;
+  }
+
   private linked(link: JoinLink, started: number): void {
-    if (this.readyState !== NearbyClient.CONNECTING) {
+    if (this.readyState === NearbyClient.CLOSED) {
       link.close();
       return;
     }
@@ -226,73 +182,77 @@ export class NearbyClient {
     this.heard = this.clock.now();
     const fields = this.opts.hello?.() ?? null;
     if (fields === null) {
-      this.opened(link);
+      this.opened();
       return;
     }
     const text = helloText(this.opts.protocolVersion ?? 1, fields);
     if (utf8Bytes(text) > this.limits.frameBytes) {
-      this.say("hello over the frame limit; not sent");
-      this.close();
+      this.giveUp("hello over the frame limit; not sent");
       return;
     }
-    try {
-      link.send(text);
-    } catch {
-      this.close();
-      return;
-    }
+    if (!this.transmit(text)) return;
     const awaitAnswer = this.opts.awaitAnswer ?? this.opts.resume === true;
     this.say(`link up in ${Math.round((this.clock.now() - started) * 1000)} ms; hello sent${awaitAnswer ? ", awaiting the answer" : ""}`);
     if (!awaitAnswer) {
-      this.opened(link);
+      this.opened();
       return;
     }
-    this.awaiting = true;
+    this.early = [];
     // the ping behind the hello says whether the link carries
-    if (!this.sendPing(link)) return;
-    this.awaitAnswer(link, this.clock.now());
+    if (this.sendPing() !== null) this.awaitAnswer();
   }
 
-  private opened(link: JoinLink): void {
+  private opened(): void {
+    // the app (or a failed resend) may have closed the client on the way here
+    if (this.link === null) return;
     this.readyState = NearbyClient.OPEN;
     this.say("open");
-    this.ping(link);
-    this.summarize(link);
-    this.keepAwake(link);
+    this.whileOpen(this.limits.pingSeconds, () => this.checkLink());
+    this.whileOpen(this.limits.summarySeconds, () => this.summarize());
+    this.keepAwake();
     this.onopen?.({} as Event);
   }
 
+  /** Runs `tick` every `seconds` until the client closes. */
+  private whileOpen(seconds: number, tick: () => void): void {
+    this.clock.setTimeout(() => {
+      if (!this.isOpen) return;
+      tick();
+      this.whileOpen(seconds, tick);
+    }, seconds);
+  }
+
   private onFrame(text: string): void {
-    if (this.awaiting) {
-      this.heard = this.clock.now();
-      if (text === PONG_TEXT) this.pingSent = null;
-      if (text === PONG_TEXT || text === KEEPALIVE_TEXT) return;
-      if (this.early.length >= EARLY_FRAMES_MAX) {
-        this.say(`awaiting: over ${EARLY_FRAMES_MAX} frames and no answer; a fresh attempt`);
-        this.close();
-        return;
-      }
-      this.early.push(text);
-      this.say(`awaiting: in ${frameType(text)}`);
-      if (this.opts.isHelloAnswer?.(text) ?? true) this.answered(text);
-      return;
-    }
-    if (this.readyState !== NearbyClient.OPEN) return;
+    if (this.early === null && !this.isOpen) return;
     const now = this.clock.now();
     this.heard = now;
     if (text === KEEPALIVE_TEXT) return;
     if (text === PONG_TEXT) {
-      if (this.pingSent !== null) this.rtts.push(Math.round((now - this.pingSent) * 1000));
+      if (this.isOpen && this.pingSent !== null) this.rtts.push(Math.round((now - this.pingSent) * 1000));
       this.pingSent = null;
       return;
     }
-    this.noteAnswer(text);
+    if (this.early !== null) {
+      this.onEarlyFrame(this.early, text);
+      return;
+    }
+    this.resend.settle(text);
     if (this.sentAt !== null) {
       this.answers.push(Math.round((now - this.sentAt) * 1000));
       this.sentAt = null;
     }
-    this.noteSeen(text);
+    this.resend.see(text);
     this.onmessage?.({ data: text } as MessageEvent);
+  }
+
+  private onEarlyFrame(early: string[], text: string): void {
+    if (early.length >= EARLY_FRAMES_MAX) {
+      this.giveUp(`awaiting: over ${EARLY_FRAMES_MAX} frames and no answer; a fresh attempt`);
+      return;
+    }
+    early.push(text);
+    this.say(`awaiting: in ${frameType(text)}`);
+    if (this.opts.isHelloAnswer?.(text) ?? true) this.answered(early, text);
   }
 
   /** The hello is out on a link that is up, with a ping behind it. By
@@ -301,153 +261,78 @@ export class NearbyClient {
    *  until the answer, a missed pong, or silentSeconds. One that has
    *  answered nothing gets resumeGraceSeconds more, then the attempt ends
    *  for a fresh one. */
-  private awaitAnswer(link: JoinLink, since: number): void {
+  private awaitAnswer(): void {
     const L = this.limits;
-    const live = () => this.link === link && this.awaiting;
+    const since = this.clock.now();
     const mark = this.pauses.paused();
+    const later = (seconds: number, fn: () => void) => this.pauses.after(() => { if (this.early !== null) fn(); }, seconds);
     const carry = () => {
-      if (!live()) return;
-      if (this.clock.now() - since - (this.pauses.paused() - mark) >= L.silentSeconds - 1e-6) {
-        this.say(`awaiting: no answer in ${L.silentSeconds} s; a fresh attempt`);
-        this.close();
-        return;
-      }
-      if (this.pingSent !== null) {
-        this.say("awaiting: no answer and no pong; a fresh attempt");
-        this.close();
-        return;
-      }
-      if (!this.sendPing(link)) return;
-      this.pauses.after(carry, L.pingSeconds);
+      const waited = this.clock.now() - since - (this.pauses.paused() - mark);
+      if (waited >= L.silentSeconds - 1e-6) this.giveUp(`awaiting: no answer in ${L.silentSeconds} s; a fresh attempt`);
+      else if (this.pingSent !== null) this.giveUp("awaiting: no answer and no pong; a fresh attempt");
+      else if (this.sendPing() !== null) later(L.pingSeconds, carry);
     };
-    this.pauses.after(() => {
-      if (!live()) return;
+    later(L.resumeSeconds, () => {
       if (this.pingSent === null) {
         this.say(`awaiting: no answer in ${L.resumeSeconds} s, but the link carries; kept`);
         carry();
         return;
       }
-      this.pauses.after(() => {
-        if (!live()) return;
-        if (this.pingSent === null) {
-          carry();
-          return;
-        }
-        this.say(`awaiting: no answer and no pong in ${L.resumeSeconds + L.resumeGraceSeconds} s; a fresh attempt`);
-        this.close();
-      }, L.resumeGraceSeconds);
-    }, L.resumeSeconds);
+      later(L.resumeGraceSeconds, () => {
+        if (this.pingSent === null) carry();
+        else this.giveUp(`awaiting: no answer and no pong in ${L.resumeSeconds + L.resumeGraceSeconds} s; a fresh attempt`);
+      });
+    });
   }
 
   /** The host answered the hello: the client is open, and the frames that
    *  came with the answer go to the app after its open, in order. */
-  private answered(answer: string): void {
-    const link = this.link!;
+  private answered(early: string[], answer: string): void {
     if (this.opts.isResumeRefusal?.(answer)) {
       this.say("resume refused by the host");
       this.opts.onState?.("failed", RESUME_REFUSED);
       this.close();
       return;
     }
-    this.awaiting = false;
-    const early = this.early;
-    this.early = [];
-    for (const text of early) this.noteSeen(text);
-    // the answer is the last of them: the latest context among them is what
-    // the host showed with its answer
-    let context: string | null = null;
-    for (const text of early) if (this.isContext(text)) context = text;
-    this.sendAgain(link, context);
-    this.opened(link);
+    this.early = null;
+    this.sendAgain(early);
+    this.opened();
     for (const text of early) {
-      if (this.readyState !== NearbyClient.OPEN) return;
+      if (!this.isOpen) return;
       this.onmessage?.({ data: text } as MessageEvent);
     }
   }
 
-  private isContext(text: string): boolean {
-    return this.opts.resend?.policy.isContext(text) ?? false;
-  }
-
-  /** A frame from the host settles each pending message it no longer shows
-   *  owed. */
-  private noteAnswer(text: string): void {
-    const r = this.opts.resend;
-    if (!r) return;
-    const isAnswer = r.policy.isAnswer?.(text) ?? r.policy.isContext(text);
-    if (!isAnswer) return;
-    const context = r.policy.isContext(text) ? text : null;
-    const owed = new Set<string>();
-    for (const [kind, pending] of r.store) {
-      if (r.policy.stillOwed(context, pending)) {
-        const id = r.policy.idOf?.(pending.text) ?? null;
-        if (id !== null) owed.add(id);
-      } else r.store.delete(kind);
-    }
-    // a message sent again is settled: the same id later is a new message
-    for (const id of this.resentIds) if (!owed.has(id)) this.resentIds.delete(id);
-  }
-
   /** Just resumed: a message the last link sent and the host never answered
-   *  goes once more, before the app hears anything, when the answer shows
-   *  it was not applied. */
-  private sendAgain(link: JoinLink, context: string | null): void {
-    const r = this.opts.resend;
-    if (!r) return;
+   *  goes once more, before the app hears anything, when the frames that
+   *  came with the answer show it was not applied. */
+  private sendAgain(early: readonly string[]): void {
     let sent = false;
-    for (const [kind, pending] of [...r.store]) {
-      if (pending.resent || !r.policy.stillOwed(context, pending)) {
-        r.store.delete(kind);
-        continue;
-      }
+    for (const pending of this.resend.owedAfter(early)) {
       try {
-        link.send(pending.text);
+        this.link?.send(pending.text);
       } catch {
         return;
       }
-      pending.resent = true;
-      const id = r.policy.idOf?.(pending.text) ?? null;
-      if (id !== null) this.resentIds.add(id);
+      this.resend.sentAgain(pending);
       this.sentAt = this.clock.now();
       sent = true;
       this.say(`resume: the unanswered ${pending.kind} sent again`);
     }
-    if (sent) this.probe(link);
+    if (sent) this.probe();
   }
 
-  private noteSeen(text: string): void {
-    if (this.isContext(text)) this.seen = text;
-  }
-
-  /** A tracked message going out is pending until the host answers it,
-   *  kept with the context it answers. One sent with no context that names
-   *  its decision is not kept, so it is never sent again. */
-  private noteSent(text: string): void {
-    const r = this.opts.resend;
-    if (!r) return;
-    const kind = r.policy.kindOf(text);
-    if (kind === null) return;
-    // re-inserted, so the kinds stay in the order sent
-    r.store.delete(kind);
-    if (this.seen === null) return;
-    if (r.policy.tracks && !r.policy.tracks(this.seen, text, kind)) return;
-    r.store.set(kind, { text, kind, context: this.seen, resent: false });
-  }
-
-  /** Ping the host every pingSeconds, so it knows this device is still
+  /** Every pingSeconds: ping the host, so it knows this device is still
    *  there; a host silent for silentSeconds is gone, and a ping unanswered
    *  for pongSeconds means this device's frames are not reaching it: either
    *  way the client closes, as a dropped link would, and the app makes a new
    *  one. */
-  private ping(link: JoinLink): void {
-    this.clock.setTimeout(() => {
-      if (this.link !== link || this.readyState !== NearbyClient.OPEN) return;
-      this.pauses.poll();
-      if (this.clock.now() - this.heard >= this.limits.silentSeconds) this.stuck("the host is silent", link);
-      else if (this.pingSent !== null && this.clock.now() - this.pingSent >= this.pongWindow(link)) this.stuck("no pong", link);
-      else if (this.pingSent === null && !this.sendPing(link)) return;
-      if (this.link === link && this.readyState === NearbyClient.OPEN) this.ping(link);
-    }, this.limits.pingSeconds);
+  private checkLink(): void {
+    this.pauses.poll();
+    const now = this.clock.now();
+    if (now - this.heard >= this.limits.silentSeconds) this.stuck("the host is silent");
+    else if (this.pingSent === null) this.sendPing();
+    else if (now - this.pingSent >= this.pongWindow()) this.stuck("no pong");
   }
 
   /** Mark the session active (a game or a call in progress) or idle. While
@@ -456,107 +341,83 @@ export class NearbyClient {
    *  between messages and hold the next one. */
   setActive(on: boolean): void {
     this.active = on;
-    if (on && this.link) this.keepAwake(this.link);
+    this.keepAwake();
   }
 
   /** Turn the keepalive off or back on (to compare, or to save power). */
   setKeepalive(on: boolean): void {
     this.keepaliveOn = on;
-    if (on && this.link) this.keepAwake(this.link);
+    this.keepAwake();
   }
 
-  private keepAwake(link: JoinLink): void {
-    if (this.keeping || !link.peerToPeer || !this.active || !this.keepaliveOn || this.readyState !== NearbyClient.OPEN) return;
+  private get wantsKeepalive(): boolean {
+    return this.isOpen && this.peerToPeer && this.active && this.keepaliveOn;
+  }
+
+  private keepAwake(): void {
+    if (this.keeping || !this.wantsKeepalive) return;
     this.keeping = true;
     this.say("keepalive running");
     const tick = () => {
-      if (this.link !== link || this.readyState !== NearbyClient.OPEN || !this.active || !this.keepaliveOn) {
+      if (!this.wantsKeepalive) {
         this.keeping = false;
         this.say("keepalive stopped");
         return;
       }
       const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-      if (!hidden) {
-        try {
-          link.send(KEEPALIVE_TEXT);
-        } catch {
-          this.keeping = false;
-          this.close();
-          return;
-        }
-      }
+      if (!hidden) this.transmit(KEEPALIVE_TEXT);
       this.clock.setTimeout(tick, this.limits.keepaliveSeconds);
     };
     this.clock.setTimeout(tick, this.limits.keepaliveSeconds);
   }
 
-  /** Every summarySeconds while open: the spread of ping round trips and
-   *  answer times, so a device log shows the spikes. */
-  private summarize(link: JoinLink): void {
-    this.clock.setTimeout(() => {
-      if (this.link !== link || this.readyState !== NearbyClient.OPEN) return;
-      this.say(`last ${this.limits.summarySeconds} s: ping ${spread(this.rtts)}; answer ${spread(this.answers)}`);
-      this.rtts = [];
-      this.answers = [];
-      this.summarize(link);
-    }, this.limits.summarySeconds);
-  }
-
-  private sendPing(link: JoinLink): boolean {
-    try {
-      link.send(PING_TEXT);
-    } catch {
-      this.close();
-      return false;
-    }
-    this.pingSent = this.clock.now();
-    return true;
+  /** Every summarySeconds: the spread of ping round trips and answer times,
+   *  so a device log shows the spikes. */
+  private summarize(): void {
+    this.say(`last ${this.limits.summarySeconds} s: ping ${spread(this.rtts)}; answer ${spread(this.answers)}`);
+    this.rtts = [];
+    this.answers = [];
   }
 
   /** Right after a message: a ping, whose pong must come back within the
    *  pong window, so a message that is not getting through turns into a
    *  new link within seconds. */
-  private probe(link: JoinLink): void {
-    if (this.pingSent === null && !this.sendPing(link)) return;
-    const sent = this.pingSent;
-    const window = this.pongWindow(link) - (sent === null ? 0 : this.clock.now() - sent);
+  private probe(): void {
+    const ping = this.pingSent ?? this.sendPing();
+    if (ping === null) return;
     this.clock.setTimeout(() => {
       this.pauses.poll();
-      if (this.link === link && this.readyState === NearbyClient.OPEN && this.pingSent === sent && sent !== null) {
-        this.stuck("no pong after a message", link);
-      }
-    }, Math.max(0, window));
+      if (this.isOpen && this.pingSent === ping) this.stuck("no pong after a message");
+    }, Math.max(0, this.pongWindow() - (this.clock.now() - ping)));
   }
 
-  private pongWindow(link: JoinLink): number {
-    return link.peerToPeer ? this.limits.pongSecondsPeerToPeer : this.limits.pongSeconds;
+  private pongWindow(): number {
+    return this.peerToPeer ? this.limits.pongSecondsPeerToPeer : this.limits.pongSeconds;
   }
 
   /** The link is stuck: the client closes so the app makes a new one, but
    *  never sooner than stuckSpacingSeconds after the last; meanwhile an
    *  answer that arrives (a pong, any frame) keeps this link. */
-  private stuck(why: string, link: JoinLink): void {
+  private stuck(why: string): void {
     const now = this.clock.now();
     const wait = (lastStuck.get(this.clock) ?? -Infinity) + this.limits.stuckSpacingSeconds - now;
-    if (wait > 0) {
-      this.say(`slow: ${why}; giving it ${wait.toFixed(1)} s more`);
-      const heard = this.heard;
-      const ping = this.pingSent;
-      this.clock.setTimeout(() => {
-        if (this.link !== link || this.readyState !== NearbyClient.OPEN) return;
-        this.pauses.poll();
-        if (ping !== null ? this.pingSent !== ping : this.heard !== heard) return;
-        this.stuck(why, link);
-      }, wait);
+    if (wait <= 0) {
+      lastStuck.set(this.clock, now);
+      this.giveUp(`STUCK: ${why}; closing for a new link`);
       return;
     }
-    lastStuck.set(this.clock, now);
-    this.say(`STUCK: ${why}; closing for a new link`);
-    this.close();
+    this.say(`slow: ${why}; giving it ${wait.toFixed(1)} s more`);
+    const { heard, pingSent } = this;
+    this.clock.setTimeout(() => {
+      if (!this.isOpen) return;
+      this.pauses.poll();
+      const answered = pingSent === null ? this.heard !== heard : this.pingSent !== pingSent;
+      if (!answered) this.stuck(why);
+    }, wait);
   }
 
   send(data: string): void {
-    if (this.readyState !== NearbyClient.OPEN || !this.link) return;
+    if (!this.isOpen) return;
     const text = this.opts.outbound ? this.opts.outbound(data) : data;
     if (text === null || utf8Bytes(text) > this.limits.frameBytes) {
       this.say("out: refused by the outbound filter or the frame limit");
@@ -564,30 +425,22 @@ export class NearbyClient {
     }
     // a further hello (after a first look, say) is the app's to send; the
     // link's upkeep is not
-    if (text === PING_TEXT || text === PONG_TEXT || text === KEEPALIVE_TEXT) {
+    if (isUpkeep(text)) {
       this.say("out: the link's own frames are not the app's to send");
       return;
     }
-    const link = this.link;
-    const id = this.resentIds.size ? this.opts.resend?.policy.idOf?.(text) ?? null : null;
-    if (id !== null && this.resentIds.has(id)) {
+    if (this.resend.isRetry(text)) {
       this.say(`out ${frameType(text)}: already sent again on this link`);
       return;
     }
-    this.noteSent(text);
-    try {
-      link.send(text);
-    } catch {
-      this.close();
-      return;
-    }
+    this.resend.track(text);
+    if (!this.transmit(text)) return;
     this.say(`out ${frameType(text)}`);
     this.sentAt = this.clock.now();
-    this.probe(link);
+    this.probe();
   }
 
   close(): void {
-    if (this.readyState >= NearbyClient.CLOSING) return;
     this.link?.close();
     this.finish();
   }
@@ -596,7 +449,6 @@ export class NearbyClient {
    *  pong it sent meanwhile are still on their way in, so neither the
    *  silence nor the pong's wait counts that time. */
   private paused(from: number, to: number): void {
-    if (this.readyState === NearbyClient.CLOSED) return;
     this.say(`this page was paused ${(to - from).toFixed(1)} s; the link is kept`);
     this.heard = Math.max(this.heard, to);
     if (this.pingSent !== null) this.pingSent = Math.max(this.pingSent, to);
@@ -606,8 +458,7 @@ export class NearbyClient {
     if (this.readyState === NearbyClient.CLOSED) return;
     this.readyState = NearbyClient.CLOSED;
     this.offPauses();
-    this.awaiting = false;
-    this.early = [];
+    this.early = null;
     this.link = null;
     // a join still looking stops now, with its wake lock
     this.abort.abort();
