@@ -4,7 +4,7 @@
 // application sees only hellos (until it admits a link) and then messages.
 // Anything that fails is dropped or ends that link; nothing here throws into
 // the application.
-import { type Clock, type PauseWatch, pauseWatch, realClock } from "./clock.js";
+import { type Clock, type PauseWatch, onPauses, pauseWatch, realClock } from "./clock.js";
 import { frameType, silentLogger, type Logger } from "./log.js";
 import {
   KEEPALIVE, KEEPALIVE_TEXT, PING, PING_TEXT, PONG_TEXT, limitsWith, parseHello, parseObject, utf8Bytes,
@@ -45,26 +45,50 @@ export interface NearbyServerOptions {
  *  against a link's rates. */
 const BACKLOG_SECONDS = 10;
 
+/** How many frames of one kind a link may send per second. After the host
+ *  page's own pause, the frames the joiner sent meanwhile arrive at once, as
+ *  the page wakes: what its allowed rate could have queued is not a flood,
+ *  so it is not counted. */
+class RateLimit {
+  private readonly perSecond: number;
+  /** Clock times of this second's counted frames. */
+  private recent: number[] = [];
+  private backlog = 0;
+  private backlogUntil = -Infinity;
+
+  constructor(perSecond: number) {
+    this.perSecond = perSecond;
+  }
+
+  allows(now: number): boolean {
+    if (now <= this.backlogUntil && this.backlog > 0) {
+      this.backlog -= 1;
+      return true;
+    }
+    this.recent = this.recent.filter((t) => now - t < 1);
+    this.recent.push(now);
+    return this.recent.length <= this.perSecond;
+  }
+
+  paused(from: number, to: number): void {
+    this.recent = [];
+    this.backlog = Math.ceil(this.perSecond * Math.min(to - from, BACKLOG_SECONDS));
+    this.backlogUntil = to + 1;
+  }
+}
+
+/** A link that is up: it is in the server's map until it is gone. */
 interface Peer {
-  device: string | null;
   admitted: boolean;
   /** Bumped at each hello deadline, so only the latest one fires. */
   deadline: number;
-  /** Clock times of this second's messages, for the rate limit. */
-  recent: number[];
-  /** The same for its pings and keepalives, on their own budget. */
-  upkeep: number[];
+  readonly messages: RateLimit;
+  /** Its pings and keepalives, on their own budget. */
+  readonly upkeep: RateLimit;
   /** Clock time of the link's latest frame, for the liveness check. */
   heard: number;
   /** The host is ending the link after its last frame: nothing more is read. */
   ending: boolean;
-  /** After the host page's own pause: frames the joiner sent meanwhile
-   *  arrive at once, until this clock time, and this many messages and
-   *  upkeep frames of them are not counted against the rates. */
-  backlogUntil: number;
-  backlogMessages: number;
-  backlogUpkeep: number;
-  closed: boolean;
 }
 
 export class NearbyServer {
@@ -77,7 +101,7 @@ export class NearbyServer {
   private readonly clock: Clock;
   private readonly log: Logger;
   /** The host page's own pauses: a link's silence leaves them out. */
-  private pauses: PauseWatch;
+  private readonly pauses: PauseWatch;
   private offPauses: () => void = () => {};
   /** Counts of what the boundary refused, by reason. */
   readonly refusedCounts: Record<string, number> = {};
@@ -114,14 +138,9 @@ export class NearbyServer {
       throw new NearbyError("failed", "stopped");
     }
     this.link = link;
-    const release = this.pauses.hold();
-    const off = this.pauses.on((from, to) => this.paused(from, to));
-    this.offPauses = () => {
-      release();
-      off();
-    };
+    this.offPauses = onPauses(this.pauses, (from, to) => this.paused(from, to));
     up = true;
-    for (const fn of held.splice(0)) fn();
+    for (const fn of held) fn();
   }
 
   stop(): void {
@@ -145,20 +164,19 @@ export class NearbyServer {
    *  messages. */
   admit(peer: string): void {
     const p = this.peers.get(peer);
-    if (p && !p.closed) p.admitted = true;
+    if (p) p.admitted = true;
   }
 
   /** A link not yet admitted has `seconds` from now to be (for a joiner
    *  that is looking before it commits). */
   extendHello(peer: string, seconds: number): void {
     const p = this.peers.get(peer);
-    if (p && !p.admitted && !p.closed) this.helloBy(peer, p, seconds);
+    if (p && !p.admitted) this.helloBy(peer, p, seconds);
   }
 
   /** One frame to `peer`; a send that fails ends that link. */
   send(peer: string, text: string): boolean {
-    const p = this.peers.get(peer);
-    if (!p || p.closed || !this.link) return false;
+    if (!this.link || !this.peers.has(peer)) return false;
     try {
       this.link.send(peer, text);
     } catch {
@@ -185,31 +203,43 @@ export class NearbyServer {
 
   private sendFailed(peer: string): void {
     if (!this.peers.has(peer)) return;
-    this.refuse("send", peer);
+    this.reject("send", peer);
+  }
+
+  /** Refuses what `peer` sent (or did not) and ends its link. */
+  private reject(reason: string, peer: string, text?: string): void {
+    this.refuse(reason, peer, text);
     this.end(peer);
   }
 
-  private refuse(reason: string, peer = "", text = ""): void {
+  private refuse(reason: string, peer?: string, text?: string): void {
     this.refusedCounts[reason] = (this.refusedCounts[reason] ?? 0) + 1;
     this.log("server", `REFUSED ${reason}${peer ? ` from ${peer}` : ""}${text ? ` (${frameType(text)})` : ""}`);
-    this.handlers.refused?.(reason, peer || undefined);
+    this.handlers.refused?.(reason, peer);
+  }
+
+  /** The cap a new link would go over, or null. */
+  private overCap(): "peers" | "unadmitted" | null {
+    if (this.peers.size >= this.limits.peers || this.stopped) return "peers";
+    const waiting = [...this.peers.values()].filter((p) => !p.admitted).length;
+    return waiting >= this.limits.unadmitted ? "unadmitted" : null;
   }
 
   private onPeer(id: string, device: string | null): void {
     this.log("server", `link ${id} up${device ? ` from ${device}` : ""}`);
-    if (this.peers.size >= this.limits.peers || this.stopped) {
-      this.refuse("peers");
-      this.link?.close(id);
-      return;
-    }
-    if ([...this.peers.values()].filter((p) => !p.admitted).length >= this.limits.unadmitted) {
-      this.refuse("unadmitted");
+    const cap = this.overCap();
+    if (cap !== null) {
+      this.refuse(cap);
       this.link?.close(id);
       return;
     }
     const peer: Peer = {
-      device, admitted: false, deadline: 0, recent: [], upkeep: [], heard: this.clock.now(), ending: false, closed: false,
-      backlogUntil: -Infinity, backlogMessages: 0, backlogUpkeep: 0,
+      admitted: false,
+      deadline: 0,
+      messages: new RateLimit(this.limits.perSecond),
+      upkeep: new RateLimit(this.limits.upkeepPerSecond),
+      heard: this.clock.now(),
+      ending: false,
     };
     this.peers.set(id, peer);
     this.helloBy(id, peer, this.limits.helloSeconds);
@@ -221,10 +251,7 @@ export class NearbyServer {
   private helloBy(id: string, peer: Peer, seconds: number): void {
     const mine = ++peer.deadline;
     this.pauses.after(() => {
-      if (this.peers.get(id) === peer && !peer.admitted && peer.deadline === mine) {
-        this.refuse("hello_timeout", id);
-        this.end(id);
-      }
+      if (this.peers.get(id) === peer && !peer.admitted && peer.deadline === mine) this.reject("hello_timeout", id);
     }, seconds);
   }
 
@@ -233,14 +260,12 @@ export class NearbyServer {
   private listen(id: string, peer: Peer): void {
     const wait = Math.max(0, peer.heard + this.limits.silentSeconds - this.clock.now());
     this.clock.setTimeout(() => {
-      if (this.peers.get(id) !== peer || peer.closed) return;
+      if (this.peers.get(id) !== peer) return;
       this.pauses.poll();
       // within a microsecond counts as due: a float clock can land a hair
       // short, and a wait that small would never move it forward
-      if (this.clock.now() - peer.heard >= this.limits.silentSeconds - 1e-6) {
-        this.refuse("silent", id);
-        this.end(id);
-      } else this.listen(id, peer);
+      if (this.clock.now() - peer.heard >= this.limits.silentSeconds - 1e-6) this.reject("silent", id);
+      else this.listen(id, peer);
     }, wait);
   }
 
@@ -249,25 +274,16 @@ export class NearbyServer {
    *  way in, so no link counts that time as its own silence. */
   private paused(from: number, to: number): void {
     this.log("server", `the host page was paused ${(to - from).toFixed(1)} s; every link is kept`);
-    // what each joiner sent at its allowed rates meanwhile arrives at once
-    // as the page wakes; it is not a flood (up to BACKLOG_SECONDS of it)
-    const span = Math.min(to - from, BACKLOG_SECONDS);
     for (const peer of this.peers.values()) {
       peer.heard = Math.max(peer.heard, to);
-      peer.recent = [];
-      peer.upkeep = [];
-      peer.backlogUntil = to + 1;
-      peer.backlogMessages = Math.ceil(this.limits.perSecond * span);
-      peer.backlogUpkeep = Math.ceil(this.limits.upkeepPerSecond * span);
+      peer.messages.paused(from, to);
+      peer.upkeep.paused(from, to);
     }
   }
 
   private onGone(id: string): void {
-    const peer = this.peers.get(id);
-    if (!peer) return;
+    if (!this.peers.delete(id)) return;
     this.log("server", `link ${id} gone`);
-    this.peers.delete(id);
-    peer.closed = true;
     try {
       this.handlers.gone?.(id);
     } catch (e) {
@@ -281,56 +297,39 @@ export class NearbyServer {
     // backlog is not counted as a flood
     this.pauses.poll();
     const peer = this.peers.get(id);
-    if (!peer || peer.closed || peer.ending) return;
+    if (!peer || peer.ending) return;
     try {
       this.receive(id, peer, text);
     } catch (e) {
       // a defect in a handler must not take the host down with it
-      this.refuse("exception", id, typeof text === "string" ? text : "");
+      this.refuse("exception", id, text);
       this.log("server", `exception: ${String(e)}`);
       this.end(id);
     }
   }
 
   private receive(id: string, peer: Peer, text: string): void {
-    if (typeof text !== "string" || utf8Bytes(text) > this.limits.frameBytes) {
-      this.refuse("size", id);
-      this.end(id);
+    if (utf8Bytes(text) > this.limits.frameBytes) {
+      this.reject("size", id);
       return;
     }
     const now = this.clock.now();
     peer.heard = now;
-    if (text === KEEPALIVE_TEXT || text === PING_TEXT) {
-      // a link's own upkeep, answered here and never seen by the app. It
-      // has its own, wider budget: a peer-to-peer link that paused hands
-      // over its held keepalives in one burst, which is not a flood
-      if (now <= peer.backlogUntil && peer.backlogUpkeep > 0) peer.backlogUpkeep -= 1;
-      else {
-        peer.upkeep = peer.upkeep.filter((t) => now - t < 1);
-        peer.upkeep.push(now);
-      }
-      if (peer.upkeep.length > this.limits.upkeepPerSecond) {
-        this.refuse("rate", id, text);
-        this.end(id);
-        return;
-      }
-      this.link?.send(id, text === PING_TEXT ? PONG_TEXT : KEEPALIVE_TEXT);
+    // a link's own upkeep is answered here and never seen by the app. It has
+    // its own, wider budget: a peer-to-peer link that paused hands over its
+    // held keepalives in one burst, which is not a flood
+    const upkeep = text === KEEPALIVE_TEXT || text === PING_TEXT;
+    if (!(upkeep ? peer.upkeep : peer.messages).allows(now)) {
+      this.reject("rate", id, text);
       return;
     }
-    if (now <= peer.backlogUntil && peer.backlogMessages > 0) peer.backlogMessages -= 1;
-    else {
-      peer.recent = peer.recent.filter((t) => now - t < 1);
-      peer.recent.push(now);
-    }
-    if (peer.recent.length > this.limits.perSecond) {
-      this.refuse("rate", id, text);
-      this.end(id);
+    if (upkeep) {
+      this.link?.send(id, text === PING_TEXT ? PONG_TEXT : KEEPALIVE_TEXT);
       return;
     }
     const msg = parseObject(text);
     if (msg === null) {
-      this.refuse("json", id);
-      this.end(id);
+      this.reject("json", id);
       return;
     }
     if (msg.type === KEEPALIVE || msg.type === PING) {
@@ -339,24 +338,23 @@ export class NearbyServer {
       return;
     }
     this.log("server", `in ${frameType(text)} from ${id}${peer.admitted ? "" : " (not admitted)"}`);
-    if (!peer.admitted) {
-      const hello = parseHello(msg);
-      if (hello === null) {
-        this.refuse("hello", id, text);
-        this.end(id);
-        return;
-      }
-      const version = this.opts.protocolVersion ?? 1;
-      if (hello.nearby_v !== version) {
-        this.refuse("version", id);
-        const reply = this.opts.versionMismatchText?.(hello.nearby_v) ?? null;
-        if (reply !== null) this.link?.send(id, reply);
-        this.endSoon(id);
-        return;
-      }
+    if (peer.admitted) this.handlers.message(id, msg, text);
+    else this.onHello(id, msg, text);
+  }
+
+  private onHello(id: string, msg: Json, text: string): void {
+    const hello = parseHello(msg);
+    if (hello === null) {
+      this.reject("hello", id, text);
+      return;
+    }
+    if (hello.nearby_v === (this.opts.protocolVersion ?? 1)) {
       this.handlers.hello(id, hello);
       return;
     }
-    this.handlers.message(id, msg, text);
+    this.refuse("version", id);
+    const reply = this.opts.versionMismatchText?.(hello.nearby_v) ?? null;
+    if (reply !== null) this.link?.send(id, reply);
+    this.endSoon(id);
   }
 }

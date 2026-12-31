@@ -25,30 +25,26 @@ export function sleep(clock: Clock, seconds: number): Promise<void> {
  */
 export class VirtualClock implements Clock {
   private t = 0;
-  private seq = 0;
-  private timers: { when: number; seq: number; fn: () => void }[] = [];
+  private timers: { when: number; fn: () => void }[] = [];
 
   now(): number {
     return this.t;
   }
 
   setTimeout(fn: () => void, seconds: number): void {
-    this.timers.push({ when: this.t + seconds, seq: this.seq++, fn });
+    this.timers.push({ when: this.t + seconds, fn });
   }
 
   /** Run timers until none are left or `done()` holds. */
   async run(done: () => boolean, maxTimers = 1_000_000): Promise<void> {
     for (let n = 0; n < maxTimers; n++) {
       await settle();
-      if (done() || !this.timers.length) return;
-      let k = 0;
-      for (let i = 1; i < this.timers.length; i++) {
-        const a = this.timers[i];
-        const b = this.timers[k];
-        if (a.when < b.when || (a.when === b.when && a.seq < b.seq)) k = i;
-      }
-      const [timer] = this.timers.splice(k, 1);
-      if (timer.when > this.t) this.t = timer.when;
+      if (done()) return;
+      // a stable sort: timers due together stay in the order they were set
+      this.timers.sort((a, b) => a.when - b.when);
+      const timer = this.timers.shift();
+      if (!timer) return;
+      this.t = Math.max(this.t, timer.when);
       timer.fn();
     }
     throw new Error(`VirtualClock: more than ${maxTimers} timers`);
@@ -90,7 +86,7 @@ const BEAT_SECONDS = 1;
  * page itself was stopped is never counted against the other end.
  */
 export class PauseWatch {
-  private users = 0;
+  private readonly users = new Set<symbol>();
   private gen = 0;
   private last = 0;
   private total = 0;
@@ -103,21 +99,18 @@ export class PauseWatch {
 
   /** Starts the beat for this user; the returned call stops it once every user has. */
   hold(): () => void {
-    if (this.users++ === 0) {
+    const user = Symbol("user");
+    this.users.add(user);
+    if (this.users.size === 1) {
       this.last = this.clock.now();
       this.beat(++this.gen);
     }
-    let held = true;
-    return () => {
-      if (!held) return;
-      held = false;
-      if (--this.users === 0) this.gen++;
-    };
+    return () => { this.users.delete(user); };
   }
 
   private beat(gen: number): void {
     this.clock.setTimeout(() => {
-      if (gen !== this.gen) return;
+      if (gen !== this.gen || this.users.size === 0) return;
       this.poll();
       this.beat(gen);
     }, BEAT_SECONDS);
@@ -125,7 +118,7 @@ export class PauseWatch {
 
   /** Tells the listeners of a pause that has just ended, if there was one. */
   poll(): void {
-    if (this.users === 0) return;
+    if (this.users.size === 0) return;
     const now = this.clock.now();
     const from = this.last;
     this.last = now;
@@ -170,4 +163,14 @@ export function pauseWatch(clock: Clock): PauseWatch {
   let w = watches.get(clock);
   if (!w) watches.set(clock, (w = new PauseWatch(clock)));
   return w;
+}
+
+/** Holds `watch` and hears its pauses; the returned call ends both. */
+export function onPauses(watch: PauseWatch, fn: (from: number, to: number) => void): () => void {
+  const release = watch.hold();
+  const off = watch.on(fn);
+  return () => {
+    release();
+    off();
+  };
 }

@@ -6,8 +6,6 @@ export * from "./protocol.js";
 export * from "./codes.js";
 export { realClock, sleep, pauseWatch, PauseWatch, PAUSE_SECONDS, type Clock } from "./clock.js";
 export { frameType, silentLogger, spread, type Logger } from "./log.js";
-export {
-  NearbyClient, EARLY_FRAMES_MAX, RESUME_REFUSED, newResendStore,
-  type NearbyClientOptions, type PendingMessage, type ResendPolicy, type ResendStore,
-} from "./client.js";
+export { NearbyClient, EARLY_FRAMES_MAX, RESUME_REFUSED, type NearbyClientOptions } from "./client.js";
+export { newResendStore, type PendingMessage, type ResendPolicy, type ResendStore } from "./resend.js";
 export { NearbyServer, type NearbyServerHandlers, type NearbyServerOptions } from "./server.js";

@@ -167,7 +167,7 @@ handlers.
   the client reports `state("failed", RESUME_REFUSED)` and closes.
 - `resend: { policy, store }`: send a message again, at most once, after a
   resume, when the host's answer shows it is still owed (see `ResendPolicy`
-  in `src/client.ts`). Keep one `ResendStore` per logical session.
+  in `src/resend.ts`). Keep one `ResendStore` per logical session.
   This is **at-most-once retransmission, not exactly-once effects**: the
   client judges "still owed" from the host's snapshot, and a host that
   applies messages asynchronously can show as owed a message it is about to

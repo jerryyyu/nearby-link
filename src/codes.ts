@@ -44,21 +44,16 @@ export function newCode(
   const buf = new Uint8Array(16);
   while (out.length < format.length) {
     random(buf);
-    for (const b of buf) {
-      if (b >= limit) continue;
-      out += format.alphabet[b % n];
-      if (out.length === format.length) break;
-    }
+    for (const b of buf) if (b < limit) out += format.alphabet.charAt(b % n);
   }
-  return out;
+  return out.slice(0, format.length);
 }
 
 /** `raw` trimmed and upper-cased, or null when it is not a code of `format`. */
 export function normalizeCode(raw: string, format: CodeFormat = DEFAULT_CODE_FORMAT): string | null {
   const code = raw.trim().toUpperCase();
-  if ([...code].length !== format.length) return null;
-  for (const ch of code) if (!format.alphabet.includes(ch)) return null;
-  return code;
+  const symbols = [...code];
+  return symbols.length === format.length && symbols.every((ch) => format.alphabet.includes(ch)) ? code : null;
 }
 
 export function isCode(raw: string, format: CodeFormat = DEFAULT_CODE_FORMAT): boolean {

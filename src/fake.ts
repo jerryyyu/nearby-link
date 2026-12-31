@@ -4,15 +4,23 @@
 // direction, a network outage and a denied permission.
 import type { Clock } from "./clock.js";
 import { DEFAULT_LIMITS, utf8Bytes } from "./protocol.js";
-import { NearbyError, type HostHandlers, type HostLink, type JoinHandlers, type JoinLink, type NearbyTransport } from "./transport.js";
+import { NearbyError, type HostHandlers, type HostLink, type JoinHandlers, type JoinLink, type LinkState, type NearbyTransport } from "./transport.js";
 
 interface FakeHost {
-  code: string;
   handlers: HostHandlers;
   peers: Map<string, JoinHandlers>;
   stopped: boolean;
   /** In the background: not advertised, so a join finds nothing. */
   away: boolean;
+}
+
+/** A join on an endpoint of the old path: it hangs until it is aborted. */
+function stalled(signal: AbortSignal | undefined): Promise<never> {
+  return new Promise((_, reject) => {
+    const aborted = () => reject(new NearbyError("failed", "aborted"));
+    signal?.addEventListener("abort", aborted, { once: true });
+    if (signal?.aborted) aborted();
+  });
 }
 
 export class FakeTransport implements NearbyTransport {
@@ -33,7 +41,7 @@ export class FakeTransport implements NearbyTransport {
   readonly wire: { from: string; to: string; text: string }[] = [];
   /** A joiner's frames to the host, by peer: lost on the way (the link
    *  stays up and the host's frames still arrive), or held until `release`. */
-  private inbound = new Map<string, "lose" | { held: (() => void)[] }>();
+  private inbound = new Map<string, "lost" | (() => void)[]>();
   /** The host's frames to a joiner, by peer: lost on the way. */
   private outboundLost = new Set<string>();
 
@@ -66,16 +74,19 @@ export class FakeTransport implements NearbyTransport {
     this.clock.setTimeout(fn, this.delay);
   }
 
+  /** Reports why a host() or join() fails, then fails it. */
+  private refuse(handlers: HostHandlers | JoinHandlers, state: LinkState): never {
+    handlers.state(state);
+    throw new NearbyError(state);
+  }
+
   private checkSize(text: string): void {
     if (utf8Bytes(text) > this.frameBytes) throw new NearbyError("failed", "frame too large");
   }
 
   async host(code: string, handlers: HostHandlers): Promise<HostLink> {
-    if (this.deny) {
-      handlers.state("denied");
-      throw new NearbyError("denied");
-    }
-    const h: FakeHost = { code, handlers, peers: new Map(), stopped: false, away: false };
+    if (this.deny) this.refuse(handlers, "denied");
+    const h: FakeHost = { handlers, peers: new Map(), stopped: false, away: false };
     this.hosts.set(code, h);
     handlers.state("ready");
     return {
@@ -96,28 +107,14 @@ export class FakeTransport implements NearbyTransport {
   /** `device`: which device joins, as the host sees it; each join is its
    *  own device unless a test names one. */
   async join(code: string, handlers: JoinHandlers, device?: string): Promise<JoinLink> {
-    if (this.deny) {
-      handlers.state("denied");
-      throw new NearbyError("denied");
-    }
-    if (!this.up && this.downMode === "stall") {
-      handlers.state("waiting");
-      // hangs until the session aborts the join
-      return new Promise<JoinLink>((_, no) => {
-        const signal = handlers.signal;
-        if (signal?.aborted) return no(new NearbyError("failed", "aborted"));
-        signal?.addEventListener("abort", () => no(new NearbyError("failed", "aborted")), { once: true });
-      });
-    }
+    if (this.deny) this.refuse(handlers, "denied");
     if (!this.up) {
-      handlers.state("wifiOff");
-      throw new NearbyError("wifiOff");
+      if (this.downMode === "fail") this.refuse(handlers, "wifiOff");
+      handlers.state("waiting");
+      return stalled(handlers.signal);
     }
     const h = this.hosts.get(code);
-    if (!h || h.stopped || h.away) {
-      handlers.state("notFound");
-      throw new NearbyError("notFound");
-    }
+    if (!h || h.away) this.refuse(handlers, "notFound");
     const peer = `p${++this.seq}`;
     const phone = device ?? `d${this.seq}`;
     h.peers.set(peer, handlers);
@@ -129,10 +126,9 @@ export class FakeTransport implements NearbyTransport {
         if (h.peers.get(peer) !== handlers) return;
         this.wire.push({ from: peer, to: "host", text });
         const arrive = () => { if (!h.stopped) h.handlers.message(peer, text); };
-        const mode = this.inbound.get(peer);
-        if (mode === "lose") return;
-        if (mode) mode.held.push(arrive);
-        else this.later(arrive);
+        const way = this.inbound.get(peer);
+        if (way === undefined) this.later(arrive);
+        else if (way !== "lost") way.push(arrive);
       },
       close: () => this.cut(h, peer),
     };
@@ -146,7 +142,7 @@ export class FakeTransport implements NearbyTransport {
 
   /** From now on `peer`'s frames to the host are lost, one way only. */
   lose(peer: string): void {
-    this.inbound.set(peer, "lose");
+    this.inbound.set(peer, "lost");
   }
 
   /** From now on the host's frames to `peer` are lost, one way only. */
@@ -156,14 +152,14 @@ export class FakeTransport implements NearbyTransport {
 
   /** From now on `peer`'s frames to the host wait until `release`. */
   hold(peer: string): void {
-    this.inbound.set(peer, { held: [] });
+    this.inbound.set(peer, []);
   }
 
   /** `peer`'s held frames arrive now, in order, and later ones as usual. */
   release(peer: string): void {
-    const mode = this.inbound.get(peer);
+    const way = this.inbound.get(peer);
     this.inbound.delete(peer);
-    if (mode && mode !== "lose") for (const arrive of mode.held) this.later(arrive);
+    if (Array.isArray(way)) for (const arrive of way) this.later(arrive);
   }
 
   /** The peer ids currently linked to `code`'s host. */
@@ -188,6 +184,10 @@ export class FakeTransport implements NearbyTransport {
     });
   }
 
+  private cutAll(h: FakeHost): void {
+    for (const peer of [...h.peers.keys()]) this.cut(h, peer);
+  }
+
   /** The host app goes to the background and the system ends its links:
    *  every joiner's link closes and the session is not found until
    *  `foreground`. */
@@ -195,7 +195,7 @@ export class FakeTransport implements NearbyTransport {
     const h = this.hosts.get(code);
     if (!h) return;
     h.away = true;
-    for (const peer of [...h.peers.keys()]) this.cut(h, peer);
+    this.cutAll(h);
     h.handlers.state("waiting", "background");
   }
 
@@ -218,7 +218,7 @@ export class FakeTransport implements NearbyTransport {
   stopHost(code: string): void {
     const h = this.hosts.get(code);
     if (!h) return;
-    for (const peer of [...h.peers.keys()]) this.cut(h, peer);
+    this.cutAll(h);
     h.stopped = true;
     this.hosts.delete(code);
   }
